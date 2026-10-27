@@ -288,8 +288,64 @@ def get_releases_prefix(product, version):
     return "{}releases/{}/".format(PRODUCT_TO_PATH[product], version)
 
 
-def get_partner_candidates_prefix(prefix, partner):
-    return "{}partner-repacks/{}/v1/".format(prefix, partner)
+def get_partner_candidates_prefix(prefix, partner, partner_build_number):
+    return f"{prefix}partner-repacks/{partner}/v{partner_build_number}/"
+
+
+def get_partner_config_entries(partner_config):
+    """Yield the "partner/subpartner" name and entry of each partner repack and attribution
+    in a release promotion partner config."""
+    for partner, subpartners in partner_config.get("release-partner-repack", {}).items():
+        for subpartner, entry in subpartners.items():
+            yield f"{partner}/{subpartner}", entry
+    for entry in partner_config.get("release-partner-attribution", {}).get("configs", []):
+        yield f"{entry['campaign']}/{entry['content']}", entry
+
+
+def get_partner_build_numbers_from_config(partner_config):
+    """Map each partner to push in a release promotion partner config to its partner build number.
+
+    Partners are the release-partner-repack and release-partner-attribution entries with
+    `publish_to_releases` set, and each uses its entry's `build_number`. A partner whose
+    entries have different build numbers raises TaskVerificationError.
+    """
+    partner_build_numbers = {}
+    for partner, entry in get_partner_config_entries(partner_config):
+        if not entry.get("publish_to_releases"):
+            continue
+        # The schema accepts integral floats such as 1.0, which must not become a "v1.0" prefix
+        partner_build_number = int(entry["build_number"])
+        if partner_build_numbers.setdefault(partner, partner_build_number) != partner_build_number:
+            raise TaskVerificationError(
+                f"Conflicting partner build numbers for {partner}: {partner_build_numbers[partner]} and {partner_build_number}",
+            )
+    return partner_build_numbers
+
+
+def get_legacy_partner_build_numbers(partners):
+    """Map each partner in the deprecated `partners` payload field to partner build number 1."""
+    if partners:
+        log.warning("The `partners` payload field is deprecated, use `partner_config` instead")
+    return {partner: 1 for partner in partners}
+
+
+def get_partner_build_numbers(payload):
+    """Map each partner to push in a push-to-releases payload to its partner build number.
+
+    When the payload has `partner_config`, which has the same structure as the
+    `release_partner_config` of the release promotion action, it alone decides the
+    partners and their build numbers, and the deprecated `partners` field is ignored.
+    Otherwise every partner in `partners` uses partner build number 1.
+    """
+    if "partner_config" in payload:
+        if payload.get("partners"):
+            log.info("Ignoring the deprecated `partners` payload field because `partner_config` is set")
+        partner_build_numbers = get_partner_build_numbers_from_config(payload["partner_config"])
+    else:
+        partner_build_numbers = get_legacy_partner_build_numbers(payload.get("partners", []))
+    for partner, partner_build_number in partner_build_numbers.items():
+        log.info(f"Using partner build number {partner_build_number} for partner {partner}")
+    return partner_build_numbers
 
 
 def get_partner_releases_prefix(product, version, partner):
@@ -303,11 +359,18 @@ def matches_exclude(keyname, excludes):
     return False
 
 
-def get_partner_match(keyname, candidates_prefix, partners):
-    for partner in partners:
-        if keyname.startswith(get_partner_candidates_prefix(candidates_prefix, partner)):
+def get_partner_match(keyname, candidates_prefix, partner_build_numbers):
+    for partner, partner_build_number in partner_build_numbers.items():
+        if keyname.startswith(get_partner_candidates_prefix(candidates_prefix, partner, partner_build_number)):
             return partner
     return None
+
+
+def warn_unmatched_partners(candidates_prefix, partner_build_numbers, matched_partners):
+    for partner, partner_build_number in partner_build_numbers.items():
+        if partner not in matched_partners:
+            partner_candidates_prefix = get_partner_candidates_prefix(candidates_prefix, partner, partner_build_number)
+            log.warning(f"Not pushing partner {partner}: no files found for partner build number {partner_build_number} under {partner_candidates_prefix}")
 
 
 def get_bucket_name(context, product, cloud):
