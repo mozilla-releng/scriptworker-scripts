@@ -1,7 +1,6 @@
 import logging
 import os
 import shlex
-import stat
 import subprocess
 import tarfile
 
@@ -108,38 +107,18 @@ def check_and_extract_tar_archive(context, tar_file_path):
             log.warning(f"{tar_file_path} does not have `repo` as topdir")
             flatpak_deflated_dir = topdir
 
-        def safe_extract(tar, path=".", *, numeric_owner=False):
-            def is_within_directory(directory, target):
-                real_directory = os.path.realpath(directory)
-                real_target = os.path.realpath(target)
-                prefix = os.path.commonprefix([real_directory, real_target])
-                return prefix == real_directory
+        flatpak_path = os.path.join(flatpak_tar_basedir, flatpak_deflated_dir)
+        real_basedir = os.path.realpath(flatpak_tar_basedir)
+        if os.path.commonpath([real_basedir, os.path.realpath(flatpak_path)]) != real_basedir:
+            raise TaskVerificationError(f"{tar_file_path} has an invalid topdir: {topdir}")
 
-            def validate_tar_member(member, path):
-                member_path = os.path.join(path, member.name)
-                if not is_within_directory(path, member_path):
-                    raise Exception("Attempted path traversal in tar file: " + member.name)
-                if member.issym():
-                    link_path = os.path.join(os.path.dirname(member_path), member.linkname)
-                    if not is_within_directory(path, link_path):
-                        raise Exception("Attempted link path traversal in tar file: " + member.name)
-                if member.mode & (stat.S_ISUID | stat.S_ISGID):
-                    raise Exception("Attempted setuid or setgid in tar file: " + member.name)
-
-            def files(tar, path):
-                for member in tar:
-                    validate_tar_member(member, path)
-                    yield member
-
-            tar.extractall(path, members=files(tar, path), numeric_owner=numeric_owner)
-
-        safe_extract(tar, path=flatpak_tar_basedir)
+        tar.extractall(path=flatpak_tar_basedir, filter="data")
 
     # we remove the `tar.xz` as it's not longer needed
     os.remove(tar_file_path)
     log.debug(f"Deleted archive from {tar_file_path}")
 
-    return os.path.join(flatpak_tar_basedir, flatpak_deflated_dir)
+    return flatpak_path
 
 
 def check_app_id_matches_flatpak(context, flatpak_path):
