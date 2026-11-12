@@ -46,7 +46,6 @@ except ImportError:
 
 sys.path.append(os.path.abspath(os.path.join(os.path.realpath(os.path.dirname(__file__)), "vendored", "mozbuild")))  # append the mozbuild vendor
 
-from mozbuild.action.tooltool import safe_extract  # noqa  # isort:skip
 from mozpack import mozjar  # noqa  # isort:skip
 
 # These files load the Widevine CDM and therefore need a .sig file to be
@@ -824,7 +823,7 @@ async def _extract_tarfile(context, from_, compression, tmp_dir=None):
             # Validate the whole member list before writing anything, so a bad
             # archive is refused rather than half extracted.
             _validate_archive_member_names(names)
-            safe_extract(t, path=tmp_dir)
+            t.extractall(path=tmp_dir, filter="data")
             for name in names:
                 # Names are validated above, but check containment of the
                 # recorded path as well (bug 2065193).
