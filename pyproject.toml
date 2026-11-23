@@ -29,6 +29,7 @@ configloader = { workspace = true }
 pytest-scriptworker-client = { workspace = true }
 scriptworker_client = { workspace = true }
 mozbuild = { path = "vendored/mozbuild" }
+simple-github = { git = "https://github.com/mozilla-releng/simple-github", rev = "refs/pull/227/head" }
 
 [dependency-groups]
 dev = [
