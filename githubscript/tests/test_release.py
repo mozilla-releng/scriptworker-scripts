@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from scriptworker_client.exceptions import TaskError
 
-import githubscript.github as github
+import githubscript.actions.release as github
 
 
 @pytest.fixture
@@ -120,17 +120,12 @@ async def test_release_missing_after_creation(github_client, release_config):
 
 
 @pytest.mark.parametrize("github_token", (None, ""))
-def test_get_github_client_app(github_client, github_token):
+def test_get_github_client_app(monkeypatch, github_client, github_token):
     constructor, client = github_client
-    config = {"taskcluster_root_url": "https://tc.example.com", "taskcluster_client_id": "worker", "taskcluster_access_token": "secret"}
-    assert github._get_github_client(config, github_token, "some_owner", "some_repo") is client
-    constructor.assert_called_once_with(
-        "some_owner",
-        "some_repo",
-        "write",
-        {"contents": "write"},
-        {"rootUrl": "https://tc.example.com", "credentials": {"clientId": "worker", "accessToken": "secret"}},
-    )
+    get_github_client = MagicMock(return_value=client)
+    monkeypatch.setattr(github, "get_github_client", get_github_client)
+    assert github._get_github_client({"some": "config"}, github_token, "some_owner", "some_repo") is client
+    get_github_client.assert_called_once_with({"some": "config"}, "some_owner", "some_repo")
     constructor.from_config.assert_not_called()
 
 

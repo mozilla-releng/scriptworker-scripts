@@ -976,3 +976,21 @@ async def test_upload_release_asset_error(aioresponses, github_client, tmp_path)
     aioresponses.post(f"{UPLOAD_URL}?name=target.zip", status=422, payload={"message": "already_exists"})
     with pytest.raises(ClientResponseError):
         await github_client.upload_release_asset({"upload_url": f"{UPLOAD_URL}{{?name,label}}"}, "target.zip", path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contents", ["héllo", b"\xff\x00"])
+@pytest.mark.parametrize(
+    "message, expected", [("Headline", {"headline": "Headline"}), ("Headline\n\nBody\nMore", {"headline": "Headline", "body": "\nBody\nMore"})]
+)
+async def test_commit_bytes_and_message(monkeypatch, contents, message, expected):
+    underlying = AsyncMock()
+    monkeypatch.setattr("scriptworker_client.github_client.TokenClient", MagicMock(return_value=underlying))
+    async with GithubClient.from_config({"token": "token"}, "owner", "repo") as client:
+        monkeypatch.setattr(client, "get_branch_head_oid", AsyncMock(return_value="head"))
+        await client.commit("main", message, {"file": contents}, ["old"])
+    variables = underlying.execute.call_args.kwargs["variables"]["input"]
+    data = contents.encode("utf-8") if isinstance(contents, str) else contents
+    assert variables["fileChanges"] == {"additions": [{"path": "file", "contents": base64.b64encode(data).decode("ascii")}], "deletions": [{"path": "old"}]}
+    assert variables["message"] == expected
+    assert variables["expectedHeadOid"] == "head"

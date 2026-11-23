@@ -1,6 +1,6 @@
 import os
 from contextlib import nullcontext as does_not_raise
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from scriptworker_client.exceptions import TaskError, TaskVerificationError
@@ -21,6 +21,7 @@ async def test_async_main(monkeypatch, action, expectation):
     task = {"payload": {}}
     monkeypatch.setattr(script, "extract_common_scope_prefix", lambda *args: "some:prefix:")
     monkeypatch.setattr(script, "get_github_project", lambda *args: "myproject")
+    monkeypatch.setattr(script, "verify_task_schema", MagicMock())
     release_config_mock = MagicMock(return_value={"release": "config"})
     monkeypatch.setattr(script, "get_release_config", release_config_mock)
     monkeypatch.setattr(script, "get_action", lambda *args: action)
@@ -33,7 +34,11 @@ async def test_async_main(monkeypatch, action, expectation):
     monkeypatch.setattr(script, "release", _dummy_release)
     with expectation:
         await script.async_main(config, task)
-    release_config_mock.assert_called_once_with(next(iter(config["github_projects"].values())), task["payload"], config, "myproject")
+    if action == "release":
+        release_config_mock.assert_called_once_with(next(iter(config["github_projects"].values())), task["payload"], config, "myproject")
+    else:
+        release_config_mock.assert_not_called()
+    script.verify_task_schema.assert_called_once_with(config, task, schema_key=f"schema_files.{action}")
 
 
 @pytest.mark.asyncio
@@ -49,6 +54,7 @@ async def test_async_main_partialmatch(monkeypatch, action, expectation):
     task = {"payload": {}}
     monkeypatch.setattr(script, "extract_common_scope_prefix", lambda *args: "some:prefix:")
     monkeypatch.setattr(script, "get_github_project", lambda *args: "myproject")
+    monkeypatch.setattr(script, "verify_task_schema", MagicMock())
     release_config_mock = MagicMock(return_value={"release": "config"})
     monkeypatch.setattr(script, "get_release_config", release_config_mock)
     monkeypatch.setattr(script, "get_action", lambda *args: action)
@@ -61,7 +67,11 @@ async def test_async_main_partialmatch(monkeypatch, action, expectation):
     monkeypatch.setattr(script, "release", _dummy_release)
     with expectation:
         await script.async_main(config, task)
-    release_config_mock.assert_called_once_with(next(iter(config["github_projects"].values())), task["payload"], config, "myproject")
+    if action == "release":
+        release_config_mock.assert_called_once_with(next(iter(config["github_projects"].values())), task["payload"], config, "myproject")
+    else:
+        release_config_mock.assert_not_called()
+    script.verify_task_schema.assert_called_once_with(config, task, schema_key=f"schema_files.{action}")
 
 
 @pytest.mark.asyncio
@@ -103,7 +113,7 @@ def test_get_default_config():
     assert script.get_default_config() == {
         "work_dir": os.path.join(parent_dir, "work_dir"),
         "verbose": False,
-        "schema_file": os.path.join(os.path.dirname(script.__file__), "data", "github_task_schema.json"),
+        "schema_files": {action: os.path.join(os.path.dirname(script.__file__), "data", f"{action}_task_schema.json") for action in ("release", "commit")},
     }
 
 
@@ -111,7 +121,7 @@ def test_main(monkeypatch):
     sync_main_mock = MagicMock()
     monkeypatch.setattr(script, "sync_main", sync_main_mock)
     script.main()
-    sync_main_mock.assert_called_once_with(script.async_main, config_path=None, default_config=script.get_default_config())
+    sync_main_mock.assert_called_once_with(script.async_main, config_path=None, default_config=script.get_default_config(), should_verify_task=False)
 
 
 @pytest.mark.asyncio
@@ -124,3 +134,20 @@ async def test_async_main_checks_action_before_release_config(monkeypatch, actio
     with pytest.raises(TaskVerificationError):
         await script.async_main(config, task)
     release_config_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_commit_dispatch(monkeypatch):
+    project = {"allowed_actions": ["commit"]}
+    config = {"github_projects": {"myproject": project}, "taskcluster_scope_prefixes": ["github:"]}
+    task = {"scopes": ["github:project:myproject", "github:action:commit", "github:path:version.txt", "github:path:l10n/*"], "payload": {}}
+    verify = MagicMock()
+    prepare = MagicMock(return_value={"contact_github": True})
+    commit = AsyncMock()
+    monkeypatch.setattr(script, "verify_task_schema", verify)
+    monkeypatch.setattr(script, "get_commit_config", prepare)
+    monkeypatch.setattr(script, "commit", commit)
+    await script.async_main(config, task)
+    verify.assert_called_once_with(config, task, schema_key="schema_files.commit")
+    prepare.assert_called_once_with(project, task["payload"], config, "myproject", ["version.txt", "l10n/*"])
+    commit.assert_awaited_once_with(config, prepare.return_value)

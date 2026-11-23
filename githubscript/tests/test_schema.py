@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from githubscript.script import get_default_config
 from scriptworker_client.client import verify_json_schema
 from scriptworker_client.exceptions import TaskVerificationError
 
@@ -74,3 +75,24 @@ def test_invalid_payload(task_schema, example_task, field, value):
     example_task["payload"][field] = value
     with pytest.raises(TaskVerificationError):
         verify_json_schema(example_task, task_schema)
+
+
+@pytest.fixture
+def commit_schema():
+    return json.loads(Path(get_default_config()["schema_files"]["commit"]).read_text())
+
+
+@pytest.fixture
+def commit_example():
+    return json.loads((Path(__file__).parent.parent / "examples/commit_task.example.json").read_text())
+
+
+def test_commit_example(commit_schema, commit_example):
+    verify_json_schema(commit_example, commit_schema)
+
+
+@pytest.mark.parametrize("field", ["branch", "commitMessage", "upstreamArtifacts", "artifactMap"])
+def test_commit_required_fields(commit_schema, commit_example, field):
+    del commit_example["payload"][field]
+    with pytest.raises(TaskVerificationError, match=field):
+        verify_json_schema(commit_example, commit_schema)

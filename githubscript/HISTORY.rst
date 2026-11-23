@@ -6,6 +6,12 @@ This project adheres to `Semantic Versioning <http://semver.org/>`__.
 [Unreleased]
 ------------
 
+Added
+~~~~~
+
+ - Add an App-token-only commit action. Branches are allowlisted in the project config, and
+   repository paths by ``<prefix>path:<path>`` task scopes.
+
 Changed
 ~~~~~~~
 

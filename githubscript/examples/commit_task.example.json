@@ -1,0 +1,33 @@
+{
+  "scopes": [
+    "project:example:github:project:example",
+    "project:example:github:action:commit"
+  ],
+  "payload": {
+    "branch": "main",
+    "commitMessage": "Update version\n\nGenerated from upstream artifacts.",
+    "upstreamArtifacts": [
+      {
+        "taskId": "dependency-task-id",
+        "taskType": "build",
+        "paths": [
+          "public/version.txt"
+        ]
+      }
+    ],
+    "artifactMap": [
+      {
+        "paths": {
+          "public/version.txt": {
+            "destinations": [
+              "version.txt"
+            ]
+          }
+        }
+      }
+    ],
+    "deletions": [
+      "l10n/obsolete.txt"
+    ]
+  }
+}

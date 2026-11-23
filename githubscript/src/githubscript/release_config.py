@@ -40,7 +40,6 @@ def get_repo(product_config, task_payload, project):
 
 def get_release_config(product_config, task_payload, config, project):
     owner, repo_name = get_repo(product_config, task_payload, project)
-
     return {
         "artifacts": _get_artifacts(task_payload, config),
         "contact_github": product_config["contact_github"],

@@ -32,6 +32,14 @@ def get_github_project(task, prefix):
     return _extract_last_chunk_of_scope(task, project_prefix)
 
 
+def get_allowed_paths(task, prefix):
+    """Return the repository paths the task may modify, from its
+    ``<prefix>path:<path>`` scopes. A trailing ``*`` matches any suffix,
+    following Taskcluster's scope semantics."""
+    path_prefix = f"{prefix}path:"
+    return [scope[len(path_prefix) :] for scope in task["scopes"] if scope.startswith(path_prefix)]
+
+
 def _extract_last_chunk_of_scope(task, prefix):
     scope = get_single_item_from_sequence(
         sequence=task["scopes"],

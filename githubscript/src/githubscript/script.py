@@ -4,12 +4,14 @@
 import logging
 import os
 
-from scriptworker_client.client import sync_main
+from scriptworker_client.client import sync_main, verify_task_schema
 from scriptworker_client.exceptions import TaskError, TaskVerificationError
 
-from githubscript.github import release
+from githubscript.actions.commit import commit
+from githubscript.actions.release import release
+from githubscript.commit_config import get_commit_config
 from githubscript.release_config import get_release_config
-from githubscript.task import check_action_is_allowed, extract_common_scope_prefix, get_action, get_github_project
+from githubscript.task import check_action_is_allowed, extract_common_scope_prefix, get_action, get_allowed_paths, get_github_project
 
 log = logging.getLogger(__name__)
 
@@ -37,13 +39,16 @@ async def async_main(config, task):
 
     action = get_action(task, prefix)
     check_action_is_allowed(project_config, action)
-    release_config = get_release_config(project_config, task["payload"], config, project)
-
-    contact_github = bool(release_config.get("contact_github"))
-    _warn_contact_github(contact_github)
+    verify_task_schema(config, task, schema_key=f"schema_files.{action}")
 
     if action == "release":
+        release_config = get_release_config(project_config, task["payload"], config, project)
+        _warn_contact_github(bool(release_config.get("contact_github")))
         await release(config, release_config)
+    elif action == "commit":
+        commit_config = get_commit_config(project_config, task["payload"], config, project, get_allowed_paths(task, prefix))
+        _warn_contact_github(bool(commit_config.get("contact_github")))
+        await commit(config, commit_config)
     else:
         raise NotImplementedError(f'Action "{action}" is not supported')
 
@@ -62,12 +67,12 @@ def get_default_config():
     return {
         "work_dir": os.path.join(parent_dir, "work_dir"),
         "verbose": False,
-        "schema_file": os.path.join(os.path.dirname(__file__), "data", "github_task_schema.json"),
+        "schema_files": {action: os.path.join(os.path.dirname(__file__), "data", f"{action}_task_schema.json") for action in ("release", "commit")},
     }
 
 
 def main(config_path=None):
-    sync_main(async_main, config_path=config_path, default_config=get_default_config())
+    sync_main(async_main, config_path=config_path, default_config=get_default_config(), should_verify_task=False)
 
 
 __name__ == "__main__" and main()

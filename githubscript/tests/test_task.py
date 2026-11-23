@@ -198,3 +198,16 @@ def test_extract_last_chunk_of_scope(task, prefix, expectation, expected_result)
 def test_check_action_is_allowed(project_config, action, expectation):
     with expectation:
         gstask.check_action_is_allowed(project_config, action)
+
+
+def test_get_allowed_paths():
+    task = {
+        "scopes": [
+            "some:prefix:project:proj",
+            "some:prefix:path:version.txt",
+            "some:prefix:path:l10n/*",
+            "other:prefix:path:secret.txt",
+            "some:prefix:paths:x",
+        ]
+    }
+    assert gstask.get_allowed_paths(task, "some:prefix:") == ["version.txt", "l10n/*"]

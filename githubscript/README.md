@@ -34,7 +34,7 @@ There are many values to edit. Example values should give you a hint about what 
 Each project's `github_token`, when set, takes precedence and produces a
 deprecation warning. Without it, githubscript requests one-hour GitHub App
 installation tokens from Taskcluster's `auth.githubRepoToken`, using the `write`
-app (see `GITHUB_APP` in `githubscript/github.py`) and the worker's
+app (see `GITHUB_APP` in `githubscript/actions/__init__.py`) and the worker's
 Taskcluster credentials (`taskcluster_root_url`, `taskcluster_client_id` and
 `taskcluster_access_token`). If a token can't be obtained, the task fails
 without falling back to a PAT.
@@ -85,3 +85,34 @@ This should download the file(s) specified in the payload and create or update t
 Follow the [scriptworker readme](https://github.com/mozilla-releng/scriptworker/blob/master/README.rst) to set up scriptworker, and use `["path/to/githubscript", "path/to/script_config.json"]` as your `task_script`.
 
 :warning: Make sure your `work_dir` points to the same directories between the scriptworker config and the githubscript config!
+
+#### Commit action
+
+The `<prefix>action:commit` scope selects a repository commit. The project must
+explicitly include `commit` in `allowed_actions`; no deployed project enables it
+by default. Commits authenticate with the same `write` GitHub App as releases
+(see [GitHub authentication](#github-authentication)) and never use
+`github_token`.
+
+Configure `allowed_branches` (for example `["main", "release/*"]`) on the
+project. A missing or empty allowlist rejects every branch. Branches use
+case-sensitive fnmatch globs.
+
+Every added or deleted repository path needs a `<prefix>path:<path>` scope on
+the task, for example `<prefix>path:version.txt`. A trailing `*` matches any
+suffix, following Taskcluster's scope semantics, so `<prefix>path:l10n/*` allows
+everything under `l10n/`. Paths are case-sensitive. Upstream tasks control the
+contents of the files, so only grant path scopes for files that are safe to
+hold arbitrary contents; never grant scopes for build scripts, CI configuration
+or other files that get executed. Repository paths are normalized before
+matching; absolute paths and any `..` component are rejected for both
+additions and deletions.
+
+See [the commit task example](examples/commit_task.example.json). The payload
+requires `branch`, `commitMessage`, `upstreamArtifacts`, and `artifactMap`.
+Artifact destinations name repository paths; file contents are read as bytes
+from the downloaded upstream artifacts. Optional `deletions` lists repository
+paths to remove. `githubOwner` and `githubRepoName` work with the project's
+`allow_github_repo_override` setting, and must match the scope project.
+Multiline messages use the first line as the headline and the remainder as body.
+With `contact_github: false`, the worker validates and logs the planned commit.

@@ -22,5 +22,5 @@ if "stream_writer" in inspect.signature(_response_init).parameters:
 
 @pytest.fixture
 def task_schema():
-    with open(get_default_config()["schema_file"]) as schema_file:
+    with open(get_default_config()["schema_files"]["release"]) as schema_file:
         return json.load(schema_file)

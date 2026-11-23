@@ -176,7 +176,7 @@ class GithubClient:
         self,
         branch: str,
         message: str,
-        additions: Optional[Dict[str, str]] = None,
+        additions: Optional[Dict[str, Union[str, bytes]]] = None,
         deletions: Optional[List[str]] = None,
     ) -> None:
         """Commit changes to the given repository and branch.
@@ -192,12 +192,11 @@ class GithubClient:
         changes = defaultdict(list)
         if additions:
             for name, contents in additions.items():
+                data = contents.encode("utf-8") if isinstance(contents, str) else contents
                 changes["additions"].append(
                     {
                         "path": name,
-                        "contents": base64.b64encode(contents.encode("utf-8")).decode(
-                            "utf-8"
-                        ),
+                        "contents": base64.b64encode(data).decode("ascii"),
                     }
                 )
 
@@ -215,13 +214,17 @@ class GithubClient:
               }
             }
         """
+        headline, separator, body = message.partition("\n")
+        commit_message = {"headline": headline}
+        if separator:
+            commit_message["body"] = body
         variables = {
             "input": {
                 "branch": {
                     "repositoryNameWithOwner": f"{self.owner}/{self.repo}",
                     "branchName": branch,
                 },
-                "message": {"headline": message},
+                "message": commit_message,
                 "fileChanges": changes,
                 "expectedHeadOid": None,
             }

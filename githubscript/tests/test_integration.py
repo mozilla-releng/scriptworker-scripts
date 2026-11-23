@@ -9,7 +9,8 @@ from scriptworker_client.client import verify_json_schema
 from scriptworker_client.exceptions import TaskVerificationError
 from yarl import URL
 
-import githubscript.github
+import githubscript.actions.commit
+import githubscript.actions.release
 from githubscript.script import main
 
 
@@ -129,7 +130,7 @@ async def _RetryClientMock(*args, **kwargs):
 
 @pytest.fixture
 def retry_client_mock(monkeypatch):
-    monkeypatch.setattr(githubscript.github, "RetryClient", _RetryClientMock)
+    monkeypatch.setattr(githubscript.actions.release, "RetryClient", _RetryClientMock)
 
 
 @pytest.fixture
@@ -254,11 +255,44 @@ def test_integration_task_schema(task, task_schema):
     verify_json_schema(task, task_schema)
 
 
-def test_main_rejects_invalid_payload(aioresponses, scriptworker_config):
+def test_main_rejects_invalid_payload(aioresponses, scriptworker_config, caplog):
     task_path = scriptworker_config.parent / "work" / "task.json"
     task = json.loads(task_path.read_text())
     del task["payload"]["gitTag"]
     task_path.write_text(json.dumps(task))
-    with pytest.raises(TaskVerificationError, match="gitTag"):
+    with pytest.raises(SystemExit) as exc:
         main(config_path=scriptworker_config)
+    assert exc.value.code != 0
+    assert "gitTag" in caplog.text
     assert not aioresponses.requests
+
+
+def test_main_commit(monkeypatch, project, scriptworker_config, caplog):
+    config = json.loads(scriptworker_config.read_text())
+    config["github_projects"][project].update(allowed_actions=["commit"], allowed_branches=["main"])
+    scriptworker_config.write_text(json.dumps(config))
+    task_path = scriptworker_config.parent / "work/task.json"
+    task = json.loads(task_path.read_text())
+    task["scopes"][1] = task["scopes"][1].replace("action:release", "action:commit")
+    task["scopes"] += ["project:mobile:reference-browser:releng:github:path:version.txt", "project:mobile:reference-browser:releng:github:path:l10n/*"]
+    source = task["payload"]["upstreamArtifacts"][0]["paths"][0]
+    task["payload"] = {
+        "branch": "main",
+        "commitMessage": "Update\n\nBody",
+        "deletions": ["l10n/old.txt"],
+        "upstreamArtifacts": [{"taskId": "dependency-task-id", "taskType": "build", "paths": [source]}],
+        "artifactMap": [{"paths": {source: {"destinations": ["version.txt"]}}}],
+    }
+    task_path.write_text(json.dumps(task))
+    client = AsyncMock()
+    constructor = MagicMock(return_value=client)
+    monkeypatch.setattr(githubscript.actions, "GithubClient", constructor)
+    main(config_path=scriptworker_config)
+    constructor.assert_called_once_with(
+        "mozilla-mobile",
+        "reference-browser",
+        "write",
+        {"contents": "write"},
+        {"rootUrl": "https://taskcluster.example.com", "credentials": {"clientId": "worker-client", "accessToken": "worker-access-token"}},
+    )
+    client.__aenter__.return_value.commit.assert_awaited_once_with("main", "Update\n\nBody", {"version.txt": b"some data"}, ["l10n/old.txt"])
