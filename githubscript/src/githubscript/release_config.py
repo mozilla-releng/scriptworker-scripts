@@ -85,7 +85,7 @@ def _find_target_path(taskcluster_path, artifact_map):
             if target_path is not None:
                 raise TaskVerificationError(
                     f'Path "{taskcluster_path}" was already defined elsewhere in `artifactMap`. '
-                    "Previous value: {target_path}. New value: {candidate_destination}"
+                    f"Previous value: {target_path}. New value: {candidate_destination}"
                 )
 
             target_path = candidate_destination

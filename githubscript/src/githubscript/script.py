@@ -35,13 +35,13 @@ async def async_main(config, task):
         if project_config is None:
             raise TaskVerificationError(f'project "{project}" does not match any config in "{list(projects)}"')
 
+    action = get_action(task, prefix)
+    check_action_is_allowed(project_config, action)
     release_config = get_release_config(project_config, task["payload"], config, project)
 
     contact_github = bool(release_config.get("contact_github"))
     _warn_contact_github(contact_github)
 
-    action = get_action(task, prefix)
-    check_action_is_allowed(project_config, action)
     if action == "release":
         await release(release_config)
     else:

@@ -17,11 +17,12 @@ import githubscript.script as script
     ),
 )
 async def test_async_main(monkeypatch, action, expectation):
-    config = {"contact_github": "true", "github_projects": {"myproject": {}}}
+    config = {"contact_github": "true", "github_projects": {"myproject": {"allowed_actions": ["release"]}}}
     task = {"payload": {}}
     monkeypatch.setattr(script, "extract_common_scope_prefix", lambda *args: "some:prefix:")
     monkeypatch.setattr(script, "get_github_project", lambda *args: "myproject")
-    monkeypatch.setattr(script, "get_release_config", lambda *args: {"release": "config"})
+    release_config_mock = MagicMock(return_value={"release": "config"})
+    monkeypatch.setattr(script, "get_release_config", release_config_mock)
     monkeypatch.setattr(script, "get_action", lambda *args: action)
     monkeypatch.setattr(script, "check_action_is_allowed", lambda *args: None)
 
@@ -31,6 +32,7 @@ async def test_async_main(monkeypatch, action, expectation):
     monkeypatch.setattr(script, "release", _dummy_release)
     with expectation:
         await script.async_main(config, task)
+    release_config_mock.assert_called_once_with(next(iter(config["github_projects"].values())), task["payload"], config, "myproject")
 
 
 @pytest.mark.asyncio
@@ -42,11 +44,12 @@ async def test_async_main(monkeypatch, action, expectation):
     ),
 )
 async def test_async_main_partialmatch(monkeypatch, action, expectation):
-    config = {"contact_github": "true", "github_projects": {"myproj*": {}}}
+    config = {"contact_github": "true", "github_projects": {"myproj*": {"allowed_actions": ["release"]}}}
     task = {"payload": {}}
     monkeypatch.setattr(script, "extract_common_scope_prefix", lambda *args: "some:prefix:")
     monkeypatch.setattr(script, "get_github_project", lambda *args: "myproject")
-    monkeypatch.setattr(script, "get_release_config", lambda *args: {"release": "config"})
+    release_config_mock = MagicMock(return_value={"release": "config"})
+    monkeypatch.setattr(script, "get_release_config", release_config_mock)
     monkeypatch.setattr(script, "get_action", lambda *args: action)
     monkeypatch.setattr(script, "check_action_is_allowed", lambda *args: None)
 
@@ -56,6 +59,7 @@ async def test_async_main_partialmatch(monkeypatch, action, expectation):
     monkeypatch.setattr(script, "release", _dummy_release)
     with expectation:
         await script.async_main(config, task)
+    release_config_mock.assert_called_once_with(next(iter(config["github_projects"].values())), task["payload"], config, "myproject")
 
 
 @pytest.mark.asyncio
@@ -105,3 +109,15 @@ def test_main(monkeypatch):
     monkeypatch.setattr(script, "sync_main", sync_main_mock)
     script.main()
     sync_main_mock.assert_called_once_with(script.async_main, config_path=None, default_config=script.get_default_config(), should_verify_task=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action_scopes", ([], ["github:action:forbidden"]))
+async def test_async_main_checks_action_before_release_config(monkeypatch, action_scopes):
+    config = {"github_projects": {"myproject": {"allowed_actions": ["release"]}}, "taskcluster_scope_prefixes": ["github:"]}
+    task = {"scopes": ["github:project:myproject", *action_scopes], "payload": {}}
+    release_config_mock = MagicMock()
+    monkeypatch.setattr(script, "get_release_config", release_config_mock)
+    with pytest.raises(TaskVerificationError):
+        await script.async_main(config, task)
+    release_config_mock.assert_not_called()

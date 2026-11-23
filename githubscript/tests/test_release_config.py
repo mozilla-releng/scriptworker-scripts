@@ -190,3 +190,9 @@ def test_get_artifacts(monkeypatch):
 def test_find_target_path(taskcluster_path, artifact_map, expectation, expected_result):
     with expectation:
         assert release_config._find_target_path(taskcluster_path, artifact_map) == expected_result
+
+
+def test_find_target_path_duplicate_error():
+    artifact_map = [{"paths": {"public/build/target.apk": {"destinations": [destination]}}} for destination in ("first.apk", "second.apk")]
+    with pytest.raises(TaskVerificationError, match="Previous value: first.apk. New value: second.apk"):
+        release_config._find_target_path("public/build/target.apk", artifact_map)
