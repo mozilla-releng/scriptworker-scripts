@@ -62,11 +62,12 @@ def get_default_config():
     return {
         "work_dir": os.path.join(parent_dir, "work_dir"),
         "verbose": False,
+        "schema_file": os.path.join(os.path.dirname(__file__), "data", "github_task_schema.json"),
     }
 
 
 def main(config_path=None):
-    sync_main(async_main, config_path=config_path, default_config=get_default_config(), should_verify_task=False)
+    sync_main(async_main, config_path=config_path, default_config=get_default_config())
 
 
 __name__ == "__main__" and main()

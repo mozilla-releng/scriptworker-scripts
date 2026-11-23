@@ -8,6 +8,8 @@ from github3.exceptions import NotFoundError
 
 import githubscript.github
 from githubscript.script import main
+from scriptworker_client.client import verify_json_schema
+from scriptworker_client.exceptions import TaskVerificationError
 
 
 @pytest.fixture
@@ -198,3 +200,17 @@ def test_main_update_release(github3_repo_mock, retry_client_mock, valid_release
         prerelease=False,
     )
     assert valid_release_mock.upload_asset.call_count == 2
+
+
+def test_integration_task_schema(task, task_schema):
+    verify_json_schema(task, task_schema)
+
+
+def test_main_rejects_invalid_payload(scriptworker_config, github3_repo_mock):
+    task_path = scriptworker_config.parent / "work" / "task.json"
+    task = json.loads(task_path.read_text())
+    del task["payload"]["gitTag"]
+    task_path.write_text(json.dumps(task))
+    with pytest.raises(TaskVerificationError, match="gitTag"):
+        main(config_path=scriptworker_config)
+    github3_repo_mock.create_release.assert_not_called()

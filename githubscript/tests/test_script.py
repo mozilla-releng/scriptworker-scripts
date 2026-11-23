@@ -101,6 +101,7 @@ def test_get_default_config():
     assert script.get_default_config() == {
         "work_dir": os.path.join(parent_dir, "work_dir"),
         "verbose": False,
+        "schema_file": os.path.join(os.path.dirname(script.__file__), "data", "github_task_schema.json"),
     }
 
 
@@ -108,7 +109,7 @@ def test_main(monkeypatch):
     sync_main_mock = MagicMock()
     monkeypatch.setattr(script, "sync_main", sync_main_mock)
     script.main()
-    sync_main_mock.assert_called_once_with(script.async_main, config_path=None, default_config=script.get_default_config(), should_verify_task=False)
+    sync_main_mock.assert_called_once_with(script.async_main, config_path=None, default_config=script.get_default_config())
 
 
 @pytest.mark.asyncio
