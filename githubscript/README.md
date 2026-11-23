@@ -29,6 +29,24 @@ cp examples/config.example.json config.json
 
 There are many values to edit. Example values should give you a hint about what to provide. If not, please see [signingscript's README](https://github.com/mozilla-releng/scriptworker-scripts/tree/master/signingscript#config-json) for more details about allowing URLs, or contact the author for other unclear areas.
 
+#### GitHub authentication
+
+Each project's `github_token`, when set, takes precedence and produces a
+deprecation warning. Without it, githubscript requests one-hour GitHub App
+installation tokens from Taskcluster's `auth.githubRepoToken`, using the `write`
+app (see `GITHUB_APP` in `githubscript/github.py`) and the worker's
+Taskcluster credentials (`taskcluster_root_url`, `taskcluster_client_id` and
+`taskcluster_access_token`). If a token can't be obtained, the task fails
+without falling back to a PAT.
+
+The worker's client, not the task, needs the scope
+`auth:github-repo-token:write/<owner>/<repo>:contents:write`, all lowercase.
+Don't grant this scope to tasks or repository roles: any task holding it could
+request a token directly and bypass githubscript's checks.
+The token is restricted to the project's repository.
+Projects with `contact_github: false` skip token requests and GitHub requests.
+Existing PAT entries remain in use until removed.
+
 #### directories and file naming
 
 If you aren't running through scriptworker, you need to manually create the directories that `work_dir` points to.  It's better to use new directories for these rather than cluttering and potentially overwriting an existing directory.  Once you set up scriptworker, `work_dir` will be regularly wiped and recreated.

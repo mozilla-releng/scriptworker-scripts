@@ -1,5 +1,8 @@
 {
     "work_dir": "/tmp/githubscript/work_dir",
+    "taskcluster_root_url": "https://firefox-ci-tc.services.mozilla.com",
+    "taskcluster_client_id": "SOME_CLIENT_ID",
+    "taskcluster_access_token": "SOME_ACCESS_TOKEN",
     "github_projects": {
         "mozilla-extensions/privileged-test-xpi": {
           "allowed_actions": ["release"],

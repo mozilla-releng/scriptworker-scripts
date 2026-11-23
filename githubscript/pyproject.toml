@@ -14,10 +14,8 @@ classifiers = [
 ]
 dependencies = [
     "aiohttp_retry >= 2.3",
-    "github3.py",
     "scriptworker",
     "scriptworker-client",
-    "taskcluster",
 ]
 
 [dependency-groups]
@@ -26,6 +24,7 @@ dev = [
     "tox-uv",
     "coverage",
     "pytest",
+    "pytest-aioresponses",
     "pytest-asyncio>=0.6.0",
     "pytest-cov",
 ]

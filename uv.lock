@@ -1286,16 +1286,15 @@ version = "0.1.0"
 source = { editable = "githubscript" }
 dependencies = [
     { name = "aiohttp-retry" },
-    { name = "github3-py" },
     { name = "scriptworker" },
     { name = "scriptworker-client" },
-    { name = "taskcluster" },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "coverage" },
     { name = "pytest" },
+    { name = "pytest-aioresponses" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "tox" },
@@ -1305,16 +1304,15 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp-retry", specifier = ">=2.3" },
-    { name = "github3-py" },
     { name = "scriptworker", git = "https://github.com/mozilla-releng/scriptworker?rev=refs%2Fpull%2F871%2Fhead" },
     { name = "scriptworker-client", editable = "scriptworker_client" },
-    { name = "taskcluster" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "coverage" },
     { name = "pytest" },
+    { name = "pytest-aioresponses" },
     { name = "pytest-asyncio", specifier = ">=0.6.0" },
     { name = "pytest-cov" },
     { name = "tox" },

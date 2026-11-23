@@ -13,7 +13,8 @@ import taskcluster.aio
 from aioresponses import CallbackResult
 from gql.transport.exceptions import TransportQueryError
 from graphql import strip_ignored_characters
-from simple_github.client import GITHUB_GRAPHQL_ENDPOINT
+from aiohttp import ClientResponseError
+from simple_github.client import GITHUB_API_ENDPOINT, GITHUB_GRAPHQL_ENDPOINT
 from taskcluster.exceptions import TaskclusterRestFailure
 from yarl import URL
 
@@ -893,3 +894,85 @@ async def test_static_token_auth(aioresponses, monkeypatch, caplog):
     auth_constructor.assert_not_called()
     assert _authorization_headers(aioresponses) == ["Bearer static-token"]
     assert "static-token" not in caplog.text
+
+
+REPO_API = f"{GITHUB_API_ENDPOINT}/repos/mozilla-mobile/placeholder-repo"
+UPLOAD_URL = "https://uploads.github.com/repos/mozilla-mobile/placeholder-repo/releases/1/assets"
+
+
+def _rest_requests(aioresponses, method, url):
+    return aioresponses.requests.get((method, URL(url)), [])
+
+
+@pytest.mark.asyncio
+async def test_get_release_by_tag(aioresponses, github_client):
+    aioresponses.get(f"{REPO_API}/releases/tags/v1.0", status=200, payload={"id": 1, "tag_name": "v1.0"})
+    assert await github_client.get_release_by_tag("v1.0") == {"id": 1, "tag_name": "v1.0"}
+
+
+@pytest.mark.asyncio
+async def test_get_release_by_tag_not_found(aioresponses, github_client):
+    aioresponses.get(f"{REPO_API}/releases/tags/v1.0", status=404, payload={"message": "Not Found"})
+    assert await github_client.get_release_by_tag("v1.0") is None
+
+
+@pytest.mark.asyncio
+async def test_get_release_by_tag_error(aioresponses, github_client):
+    aioresponses.get(f"{REPO_API}/releases/tags/v1.0", status=403, payload={"message": "Forbidden"})
+    with pytest.raises(ClientResponseError):
+        await github_client.get_release_by_tag("v1.0")
+
+
+@pytest.mark.asyncio
+async def test_create_release(aioresponses, github_client):
+    aioresponses.post(f"{REPO_API}/releases", status=201, payload={"id": 1})
+    assert await github_client.create_release(tag_name="v1.0", name="Release 1.0", prerelease=False) == {"id": 1}
+    (request,) = _rest_requests(aioresponses, "POST", f"{REPO_API}/releases")
+    assert json.loads(request.kwargs["data"]) == {"tag_name": "v1.0", "name": "Release 1.0", "prerelease": False}
+
+
+@pytest.mark.asyncio
+async def test_update_release(aioresponses, github_client):
+    aioresponses.patch(f"{REPO_API}/releases/1", status=200, payload={"id": 1, "name": "New name"})
+    assert await github_client.update_release(1, name="New name") == {"id": 1, "name": "New name"}
+    (request,) = _rest_requests(aioresponses, "PATCH", f"{REPO_API}/releases/1")
+    assert json.loads(request.kwargs["data"]) == {"name": "New name"}
+
+
+@pytest.mark.asyncio
+async def test_get_release_assets(aioresponses, github_client):
+    aioresponses.get(f"{REPO_API}/releases/1/assets?page=1&per_page=2", status=200, payload=[{"id": 1}, {"id": 2}])
+    aioresponses.get(f"{REPO_API}/releases/1/assets?page=2&per_page=2", status=200, payload=[{"id": 3}])
+    assert await github_client.get_release_assets(1, per_page=2) == [{"id": 1}, {"id": 2}, {"id": 3}]
+
+
+@pytest.mark.asyncio
+async def test_delete_release_asset(aioresponses, github_client):
+    aioresponses.delete(f"{REPO_API}/releases/assets/10", status=204)
+    assert await github_client.delete_release_asset(10) is None
+    assert len(_rest_requests(aioresponses, "DELETE", f"{REPO_API}/releases/assets/10")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type, expected_content_type", (("application/zip", "application/zip"), (None, "application/octet-stream")))
+async def test_upload_release_asset(aioresponses, github_client, tmp_path, content_type, expected_content_type):
+    path = tmp_path / "target.zip"
+    path.write_bytes(b"some data")
+    release = {"id": 1, "upload_url": f"{UPLOAD_URL}{{?name,label}}"}
+    aioresponses.post(f"{UPLOAD_URL}?name=target.zip", status=201, payload={"id": 100, "name": "target.zip"})
+
+    assert await github_client.upload_release_asset(release, "target.zip", path, content_type) == {"id": 100, "name": "target.zip"}
+
+    (request,) = _rest_requests(aioresponses, "POST", f"{UPLOAD_URL}?name=target.zip")
+    assert request.kwargs["headers"]["Authorization"] == "Bearer 111"
+    assert request.kwargs["headers"]["Content-Type"] == expected_content_type
+    assert request.kwargs["data"].name == str(path)
+
+
+@pytest.mark.asyncio
+async def test_upload_release_asset_error(aioresponses, github_client, tmp_path):
+    path = tmp_path / "target.zip"
+    path.write_bytes(b"some data")
+    aioresponses.post(f"{UPLOAD_URL}?name=target.zip", status=422, payload={"message": "already_exists"})
+    with pytest.raises(ClientResponseError):
+        await github_client.upload_release_asset({"upload_url": f"{UPLOAD_URL}{{?name,label}}"}, "target.zip", path)

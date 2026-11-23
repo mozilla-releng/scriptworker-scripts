@@ -1,5 +1,8 @@
 work_dir: { "$eval": "WORK_DIR" }
 verbose: { "$eval": "VERBOSE == 'true'" }
+taskcluster_root_url: { "$eval": "TASKCLUSTER_ROOT_URL" }
+taskcluster_client_id: { "$eval": "TASKCLUSTER_CLIENT_ID" }
+taskcluster_access_token: { "$eval": "TASKCLUSTER_ACCESS_TOKEN" }
 github_projects:
   $switch:
     'COT_PRODUCT == "mobile" && ENV == "prod"':

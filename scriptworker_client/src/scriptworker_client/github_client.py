@@ -10,6 +10,7 @@ from string import Template
 from textwrap import dedent
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import aiohttp
 from gql.transport.exceptions import TransportQueryError
 from simple_github import AppClient, AsyncClient, TaskclusterAuth, TokenClient
 
@@ -313,6 +314,126 @@ class GithubClient:
                     ret[name] = v["text"]
 
         return ret
+
+    async def _rest(
+        self, method: str, path: str, data: Optional[Dict[str, Any]] = None, params: Optional[Dict[str, Any]] = None, allow_404: bool = False
+    ) -> Any:
+        """Make a request to Github's REST API.
+
+        Args:
+            method (str): The HTTP method.
+            path (str): The path of the request, relative to the API root.
+            data (Dict): Data to send as a JSON body (optional).
+            params (Dict): Query string parameters (optional).
+            allow_404 (bool): Return ``None`` instead of raising when the resource
+                doesn't exist.
+
+        Returns:
+            The decoded JSON response, or ``None`` if there is no content.
+        """
+        kwargs: Dict[str, Any] = {}
+        if data is not None:
+            kwargs["data"] = json.dumps(data)
+            kwargs["headers"] = {"Content-Type": "application/json"}
+        if params:
+            kwargs["params"] = params
+
+        response = await self._client.request(method, path, **kwargs)
+        async with response:
+            if allow_404 and response.status == 404:
+                return None
+            response.raise_for_status()
+            if response.status == 204:
+                return None
+            return await response.json()
+
+    async def get_release_by_tag(self, tag: str) -> Optional[Dict[str, Any]]:
+        """Get the release associated with a tag.
+
+        Args:
+            tag (str): The name of the tag.
+
+        Returns:
+            Dict: The release, or ``None`` if there is no release for this tag.
+        """
+        return await self._rest("GET", f"repos/{self.owner}/{self.repo}/releases/tags/{tag}", allow_404=True)
+
+    async def create_release(self, **fields: Any) -> Dict[str, Any]:
+        """Create a release.
+
+        Args:
+            fields: The release attributes, e.g. ``tag_name``, ``name``, ``body``,
+                ``target_commitish``, ``draft`` and ``prerelease``.
+
+        Returns:
+            Dict: The created release.
+        """
+        return await self._rest("POST", f"repos/{self.owner}/{self.repo}/releases", data=fields)
+
+    async def update_release(self, release_id: int, **fields: Any) -> Dict[str, Any]:
+        """Update a release.
+
+        Args:
+            release_id (int): The ID of the release.
+            fields: The release attributes to update.
+
+        Returns:
+            Dict: The updated release.
+        """
+        return await self._rest("PATCH", f"repos/{self.owner}/{self.repo}/releases/{release_id}", data=fields)
+
+    async def get_release_assets(self, release_id: int, per_page: int = 100) -> List[Dict[str, Any]]:
+        """Get all assets attached to a release.
+
+        Args:
+            release_id (int): The ID of the release.
+            per_page (int): The number of assets to fetch per request.
+
+        Returns:
+            List: The assets of the release.
+        """
+        assets: List[Dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = await self._rest("GET", f"repos/{self.owner}/{self.repo}/releases/{release_id}/assets", params={"per_page": per_page, "page": page})
+            assets.extend(batch)
+            if len(batch) < per_page:
+                return assets
+            page += 1
+
+    async def delete_release_asset(self, asset_id: int) -> None:
+        """Delete a release asset.
+
+        Args:
+            asset_id (int): The ID of the asset.
+        """
+        await self._rest("DELETE", f"repos/{self.owner}/{self.repo}/releases/assets/{asset_id}")
+
+    async def upload_release_asset(self, release: Dict[str, Any], name: str, path: Union[str, Path], content_type: Optional[str] = None) -> Dict[str, Any]:
+        """Upload a file as a release asset.
+
+        Args:
+            release (Dict): The release, as returned by ``get_release_by_tag``.
+            name (str): The name of the asset.
+            path (str): The path of the file to upload.
+            content_type (str): The content type of the asset. Defaults to
+                ``application/octet-stream``.
+
+        Returns:
+            Dict: The created asset.
+        """
+        # `upload_url` is a URI template, e.g. `https://uploads.github.com/.../assets{?name,label}`.
+        url = release["upload_url"].split("{", 1)[0]
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {await self._client.get_token()}",
+            "Content-Type": content_type or "application/octet-stream",
+        }
+        async with aiohttp.ClientSession() as session:
+            with open(path, "rb") as fh:
+                async with session.post(url, params={"name": name}, data=fh, headers=headers) as response:
+                    response.raise_for_status()
+                    return await response.json()
 
     async def get_branch_head_oid(self, branch: str) -> str:
         """Get the revision of the tip of the given branch.

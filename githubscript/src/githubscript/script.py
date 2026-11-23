@@ -43,7 +43,7 @@ async def async_main(config, task):
     _warn_contact_github(contact_github)
 
     if action == "release":
-        await release(release_config)
+        await release(config, release_config)
     else:
         raise NotImplementedError(f'Action "{action}" is not supported')
 

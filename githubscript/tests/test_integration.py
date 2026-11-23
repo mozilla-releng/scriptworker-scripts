@@ -1,15 +1,16 @@
 import json
 from contextlib import asynccontextmanager
-from copy import deepcopy
-from unittest.mock import MagicMock
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from github3.exceptions import NotFoundError
+import taskcluster.aio
+from scriptworker_client.client import verify_json_schema
+from scriptworker_client.exceptions import TaskVerificationError
+from yarl import URL
 
 import githubscript.github
 from githubscript.script import main
-from scriptworker_client.client import verify_json_schema
-from scriptworker_client.exceptions import TaskVerificationError
 
 
 @pytest.fixture
@@ -35,6 +36,9 @@ def config():
             },
         },
         "taskcluster_scope_prefixes": ["project:mobile:reference-browser:releng:github:"],
+        "taskcluster_root_url": "https://taskcluster.example.com",
+        "taskcluster_client_id": "worker-client",
+        "taskcluster_access_token": "worker-access-token",
         "verbose": True,
     }
 
@@ -68,31 +72,46 @@ def task(project):
     }
 
 
-class _GitHubClient:
-    _repository = MagicMock()
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    @classmethod
-    def repository(cls, *args, **kwargs):
-        cls._repository.repository_args = args
-        return cls._repository
-
-    @classmethod
-    def reset_repository(cls):
-        cls._repository = MagicMock()
-        return cls._repository
+API_URL = "https://api.github.com/repos/mozilla-mobile/reference-browser"
+RELEASE_URL = f"{API_URL}/releases/tags/v5.2.0"
+ASSETS_URL = f"{API_URL}/releases/1/assets?page=1&per_page=100"
+UPLOAD_URL = "https://uploads.github.com/repos/mozilla-mobile/reference-browser/releases/1/assets"
+ASSET_NAMES = ("firefox_preview_v5.2_arm64.apk", "firefox_preview_v5.2_x86_64.apk")
 
 
-@pytest.fixture
-def github3_repo_mock(monkeypatch):
-    # _repository is a class attribute because githubscript instanciates it later and we
-    # want to know get the value here. That's also why we reset it in this fixture.
-    # It has to be reset from a test to another but not within a test.
-    repo_mock = _GitHubClient.reset_repository()
-    monkeypatch.setattr(githubscript.github, "GitHub", _GitHubClient)
-    yield repo_mock
+def _release_payload(**kwargs):
+    return {
+        "id": 1,
+        "tag_name": "v5.2.0",
+        "target_commitish": "release/v5.2.0",
+        "name": "Firefox 5.2",
+        "body": None,
+        "prerelease": False,
+        "upload_url": f"{UPLOAD_URL}{{?name,label}}",
+        **kwargs,
+    }
+
+
+def _assets_payload():
+    return [
+        {
+            "id": i,
+            "name": name,
+            "content_type": "application/vnd.android.package-archive",
+            "size": 9,
+            "browser_download_url": f"https://github.com/download/{name}",
+        }
+        for i, name in enumerate(ASSET_NAMES)
+    ]
+
+
+def _mock_uploads(aioresponses):
+    for name in ASSET_NAMES:
+        aioresponses.post(f"{UPLOAD_URL}?name={name}", status=201, payload={"id": 100, "name": name})
+
+
+def _requests(aioresponses, method, url):
+    return aioresponses.requests.get((method, URL(url)), [])
 
 
 @asynccontextmanager
@@ -111,30 +130,6 @@ async def _RetryClientMock(*args, **kwargs):
 @pytest.fixture
 def retry_client_mock(monkeypatch):
     monkeypatch.setattr(githubscript.github, "RetryClient", _RetryClientMock)
-
-
-@pytest.fixture
-def valid_release_mock():
-    valid_release_mock = MagicMock(
-        tag_name="v5.2.0",
-        target_commitish="release/v5.2.0",
-        prerelease=False,
-    )
-    valid_release_mock.configure_mock(name="Firefox 5.2")
-
-    yield valid_release_mock
-
-
-@pytest.fixture
-def valid_release_with_assets_mock(valid_release_mock):
-    valid_release_with_assets_mock = deepcopy(valid_release_mock)
-    first_asset_mock = MagicMock(content_type="application/vnd.android.package-archive", size=9)
-    first_asset_mock.configure_mock(name="firefox_preview_v5.2_arm64.apk")
-    second_asset_mock = MagicMock(content_type="application/vnd.android.package-archive", size=9)
-    second_asset_mock.configure_mock(name="firefox_preview_v5.2_x86_64.apk")
-    valid_release_with_assets_mock.assets.return_value = [first_asset_mock, second_asset_mock]
-
-    yield valid_release_with_assets_mock
 
 
 @pytest.fixture
@@ -161,56 +156,109 @@ def scriptworker_config(tmp_path, config, task):
 
 
 @pytest.mark.parametrize("project", ("mozilla-mobile/reference-browser", "reference-browser"))
-def test_main_create_release(github3_repo_mock, retry_client_mock, valid_release_mock, valid_release_with_assets_mock, scriptworker_config):
-    github3_repo_mock.release_from_tag.side_effect = [
-        NotFoundError(MagicMock()),
-        valid_release_mock,
-        valid_release_with_assets_mock,
-    ]
+def test_main_create_release(aioresponses, retry_client_mock, scriptworker_config):
+    aioresponses.get(RELEASE_URL, status=404, payload={"message": "Not Found"})
+    aioresponses.post(f"{API_URL}/releases", status=201, payload=_release_payload())
+    aioresponses.get(RELEASE_URL, status=200, payload=_release_payload())
+    aioresponses.get(ASSETS_URL, status=200, payload=[])
+    _mock_uploads(aioresponses)
+    aioresponses.get(RELEASE_URL, status=200, payload=_release_payload())
+    aioresponses.get(ASSETS_URL, status=200, payload=_assets_payload())
 
     main(config_path=scriptworker_config)
-    github3_repo_mock.create_release.assert_called_once_with(
-        tag_name="v5.2.0", name="Firefox 5.2", draft=False, prerelease=False, target_commitish="b94cfdf06be2be4b5a3c83ab4095eb2ecde7ba71"
-    )
-    assert github3_repo_mock.repository_args == ("mozilla-mobile", "reference-browser")
-    assert github3_repo_mock.edit.call_count == 0
-    assert valid_release_mock.upload_asset.call_count == 2
+
+    (create_request,) = _requests(aioresponses, "POST", f"{API_URL}/releases")
+    assert json.loads(create_request.kwargs["data"]) == {
+        "tag_name": "v5.2.0",
+        "name": "Firefox 5.2",
+        "draft": False,
+        "prerelease": False,
+        "target_commitish": "b94cfdf06be2be4b5a3c83ab4095eb2ecde7ba71",
+    }
+    assert not _requests(aioresponses, "PATCH", f"{API_URL}/releases/1")
+    for name in ASSET_NAMES:
+        (upload_request,) = _requests(aioresponses, "POST", f"{UPLOAD_URL}?name={name}")
+        assert upload_request.kwargs["headers"]["Authorization"] == "Bearer SOME_TOKEN"
+        assert upload_request.kwargs["headers"]["Content-Type"] == "application/vnd.android.package-archive"
 
 
-def test_main_update_release(github3_repo_mock, retry_client_mock, valid_release_mock, valid_release_with_assets_mock, scriptworker_config):
-    incomplete_release_mock = MagicMock(
-        tag_name="v5.2.0",
-        target_commitish="b94cfdf06be2be4b5a3c83ab4095eb2ecde7ba71",
-        prerelease=False,
-    )
-    incomplete_release_mock.configure_mock(name="Firefox Preview 5.2")
-
-    github3_repo_mock.release_from_tag.side_effect = [
-        incomplete_release_mock,
-        valid_release_mock,
-        valid_release_with_assets_mock,
-    ]
+def test_main_update_release(aioresponses, retry_client_mock, scriptworker_config):
+    aioresponses.get(RELEASE_URL, status=200, payload=_release_payload(name="Firefox Preview 5.2"))
+    aioresponses.patch(f"{API_URL}/releases/1", status=200, payload=_release_payload())
+    aioresponses.get(RELEASE_URL, status=200, payload=_release_payload())
+    aioresponses.get(ASSETS_URL, status=200, payload=[])
+    _mock_uploads(aioresponses)
+    aioresponses.get(RELEASE_URL, status=200, payload=_release_payload())
+    aioresponses.get(ASSETS_URL, status=200, payload=_assets_payload())
 
     main(config_path=scriptworker_config)
-    assert github3_repo_mock.create_release.call_count == 0
-    incomplete_release_mock.edit.assert_called_with(
-        tag_name="v5.2.0",
-        name="Firefox 5.2",
-        draft=False,
-        prerelease=False,
+
+    assert not _requests(aioresponses, "POST", f"{API_URL}/releases")
+    (update_request,) = _requests(aioresponses, "PATCH", f"{API_URL}/releases/1")
+    assert json.loads(update_request.kwargs["data"]) == {"tag_name": "v5.2.0", "name": "Firefox 5.2", "draft": False, "prerelease": False}
+    for name in ASSET_NAMES:
+        assert len(_requests(aioresponses, "POST", f"{UPLOAD_URL}?name={name}")) == 1
+
+
+def test_main_existing_release_with_assets(aioresponses, retry_client_mock, scriptworker_config):
+    for _ in range(3):
+        aioresponses.get(RELEASE_URL, status=200, payload=_release_payload())
+    for _ in range(2):
+        aioresponses.get(ASSETS_URL, status=200, payload=_assets_payload())
+
+    main(config_path=scriptworker_config)
+
+    assert not _requests(aioresponses, "POST", f"{API_URL}/releases")
+    assert not _requests(aioresponses, "PATCH", f"{API_URL}/releases/1")
+    for name in ASSET_NAMES:
+        assert not _requests(aioresponses, "POST", f"{UPLOAD_URL}?name={name}")
+
+
+def test_main_github_app_token(monkeypatch, aioresponses, retry_client_mock, project, config, scriptworker_config, caplog):
+    config["work_dir"] = json.loads(scriptworker_config.read_text())["work_dir"]
+    config["github_projects"][project].pop("github_token")
+    scriptworker_config.write_text(json.dumps(config))
+    expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    tc_auth = MagicMock(githubRepoToken=AsyncMock(return_value={"token": "installation-token", "expires": expires}))
+    tc_auth_constructor = MagicMock(return_value=tc_auth)
+    monkeypatch.setattr(taskcluster.aio, "Auth", tc_auth_constructor)
+    for _ in range(3):
+        aioresponses.get(RELEASE_URL, status=200, payload=_release_payload())
+    aioresponses.get(ASSETS_URL, status=200, payload=[])
+    _mock_uploads(aioresponses)
+    aioresponses.get(ASSETS_URL, status=200, payload=_assets_payload())
+
+    main(config_path=scriptworker_config)
+
+    tc_auth_constructor.assert_called_once_with(
+        {"rootUrl": "https://taskcluster.example.com", "credentials": {"clientId": "worker-client", "accessToken": "worker-access-token"}}
     )
-    assert valid_release_mock.upload_asset.call_count == 2
+    tc_auth.githubRepoToken.assert_awaited_once_with("write", "mozilla-mobile", {"repositories": ["reference-browser"], "permissions": {"contents": "write"}})
+    for name in ASSET_NAMES:
+        (upload_request,) = _requests(aioresponses, "POST", f"{UPLOAD_URL}?name={name}")
+        assert upload_request.kwargs["headers"]["Authorization"] == "Bearer installation-token"
+    assert "installation-token" not in caplog.text
+
+
+def test_main_contact_github_disabled(aioresponses, project, config, scriptworker_config):
+    config["github_projects"][project]["contact_github"] = False
+    config["work_dir"] = json.loads(scriptworker_config.read_text())["work_dir"]
+    scriptworker_config.write_text(json.dumps(config))
+
+    main(config_path=scriptworker_config)
+
+    assert not aioresponses.requests
 
 
 def test_integration_task_schema(task, task_schema):
     verify_json_schema(task, task_schema)
 
 
-def test_main_rejects_invalid_payload(scriptworker_config, github3_repo_mock):
+def test_main_rejects_invalid_payload(aioresponses, scriptworker_config):
     task_path = scriptworker_config.parent / "work" / "task.json"
     task = json.loads(task_path.read_text())
     del task["payload"]["gitTag"]
     task_path.write_text(json.dumps(task))
     with pytest.raises(TaskVerificationError, match="gitTag"):
         main(config_path=scriptworker_config)
-    github3_repo_mock.create_release.assert_not_called()
+    assert not aioresponses.requests

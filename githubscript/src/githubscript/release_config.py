@@ -48,7 +48,7 @@ def get_release_config(product_config, task_payload, config, project):
         "git_tag": task_payload["gitTag"],
         "github_owner": owner,
         "github_repo_name": repo_name,
-        "github_token": product_config["github_token"],
+        "github_token": product_config.get("github_token"),
         "is_prerelease": task_payload["isPrerelease"],
         "release_name": task_payload["releaseName"],
         "release_body": task_payload.get("releaseBody"),

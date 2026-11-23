@@ -26,7 +26,8 @@ async def test_async_main(monkeypatch, action, expectation):
     monkeypatch.setattr(script, "get_action", lambda *args: action)
     monkeypatch.setattr(script, "check_action_is_allowed", lambda *args: None)
 
-    async def _dummy_release(release_config):
+    async def _dummy_release(config_, release_config):
+        assert config_ is config
         assert release_config == {"release": "config"}
 
     monkeypatch.setattr(script, "release", _dummy_release)
@@ -53,7 +54,8 @@ async def test_async_main_partialmatch(monkeypatch, action, expectation):
     monkeypatch.setattr(script, "get_action", lambda *args: action)
     monkeypatch.setattr(script, "check_action_is_allowed", lambda *args: None)
 
-    async def _dummy_release(release_config):
+    async def _dummy_release(config_, release_config):
+        assert config_ is config
         assert release_config == {"release": "config"}
 
     monkeypatch.setattr(script, "release", _dummy_release)
