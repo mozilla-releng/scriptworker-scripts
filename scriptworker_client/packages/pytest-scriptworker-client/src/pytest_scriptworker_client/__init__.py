@@ -28,7 +28,7 @@ async def github_client(github_installation_responses, privkey_file):
 
     github_installation_responses(owner)
 
-    client = GithubClient(config, owner, repo)
+    client = GithubClient.from_config(config, owner, repo)
     yield client
     await client.close()
 
@@ -44,7 +44,7 @@ def github_installation_responses(aioresponses):
         aioresponses.post(
             f"{GITHUB_API_ENDPOINT}/app/installations/1/access_tokens",
             status=200,
-            payload={"token": "111"},
+            payload={"token": "111", "expires_at": "2099-01-01T00:00:00Z"},
         )
 
     return inner

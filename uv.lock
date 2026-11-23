@@ -3417,7 +3417,7 @@ dependencies = [
     { name = "immutabledict" },
     { name = "jsonschema" },
     { name = "pyyaml" },
-    { name = "simple-github" },
+    { name = "simple-github", extra = ["taskcluster"] },
 ]
 
 [package.dev-dependencies]
@@ -3444,7 +3444,7 @@ requires-dist = [
     { name = "immutabledict" },
     { name = "jsonschema" },
     { name = "pyyaml" },
-    { name = "simple-github", git = "https://github.com/mozilla-releng/simple-github?rev=refs%2Fpull%2F227%2Fhead" },
+    { name = "simple-github", extras = ["taskcluster"], git = "https://github.com/mozilla-releng/simple-github?rev=refs%2Fpull%2F227%2Fhead" },
 ]
 
 [package.metadata.requires-dev]
@@ -3617,6 +3617,11 @@ dependencies = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "requests" },
     { name = "tenacity" },
+]
+
+[package.optional-dependencies]
+taskcluster = [
+    { name = "taskcluster" },
 ]
 
 [[package]]

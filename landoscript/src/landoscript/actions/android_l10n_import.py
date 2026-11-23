@@ -44,7 +44,7 @@ async def run(
     l10n_repo_url = android_l10n_import_info.from_repo_url
     l10n_owner, l10n_repo = extract_github_repo_owner_and_name(l10n_repo_url)
 
-    async with GithubClient(github_config, l10n_owner, l10n_repo) as l10n_github_client:
+    async with GithubClient.from_config(github_config, l10n_owner, l10n_repo) as l10n_github_client:
         toml_files = [info.toml_path for info in android_l10n_import_info.toml_info]
         # we always take the tip of the default branch when importing new strings
         toml_contents = await l10n_github_client.get_files(toml_files)

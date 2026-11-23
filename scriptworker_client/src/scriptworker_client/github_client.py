@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import logging
 from collections import defaultdict
 from pathlib import Path
@@ -10,7 +11,7 @@ from textwrap import dedent
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from gql.transport.exceptions import TransportQueryError
-from simple_github import AppClient
+from simple_github import AppClient, AsyncClient, TaskclusterAuth, TokenClient
 
 from scriptworker_client.utils import retry_async
 
@@ -26,13 +27,84 @@ class EmptyPathError(Exception):
 
 
 class GithubClient:
-    def __init__(self, github_config, owner, repo):
-        with open(github_config["privkey_file"]) as fh:
-            privkey = fh.read()
-        self.app_id = github_config["app_id"]
+    def __init__(
+        self,
+        owner: str,
+        repo: str,
+        app: str,
+        permissions: Dict[str, str],
+        taskcluster_options: Dict[str, Any],
+    ):
+        """Create a client for ``owner``/``repo``, authenticated as ``app``.
+
+        Tokens are repository scoped GitHub App installation tokens issued by
+        Taskcluster's ``auth.githubRepoToken``. The Taskcluster credentials
+        need an
+        ``auth:github-repo-token:<app>/<owner>/<repo>:<permission>:<level>``
+        scope for each requested permission. Use the worker's credentials
+        rather than the task's, so that only the worker can obtain tokens.
+
+        Args:
+            owner (str): The repository owner.
+            repo (str): The repository name.
+            app (str): The name of the GitHub App, as registered in Taskcluster.
+            permissions (dict): GitHub permission names mapped to access
+                levels, e.g. ``{"contents": "write"}``.
+            taskcluster_options (dict): Options for the ``taskcluster`` client
+                used to request tokens, containing ``rootUrl`` and
+                ``credentials``.
+        """
         self.owner = owner
         self.repo = repo
-        self._client = AppClient(self.app_id, privkey, owner=owner, repositories=[repo])
+        auth = TaskclusterAuth(
+            app,
+            owner,
+            repo,
+            permissions,
+            taskcluster_options=taskcluster_options,
+        )
+        self._client = AsyncClient(auth=auth)
+
+    @classmethod
+    def from_config(cls, github_config: Dict[str, Any], owner: str, repo: str):
+        """Create a client for ``owner``/``repo`` from worker configuration.
+
+        ``github_config`` contains one of:
+
+        * ``github_app``, ``github_app_permissions`` and
+          ``taskcluster_options``: passed to the main constructor.
+        * ``app_id`` and ``privkey_file``: authenticate as a GitHub App
+          installation directly. Deprecated.
+        * ``token``: a static GitHub token. Deprecated.
+
+        Args:
+            github_config (dict): The authentication configuration.
+            owner (str): The repository owner.
+            repo (str): The repository name.
+        """
+        if app := github_config.get("github_app"):
+            return cls(
+                owner,
+                repo,
+                app,
+                github_config["github_app_permissions"],
+                github_config["taskcluster_options"],
+            )
+
+        if github_config.get("token"):
+            client = TokenClient(github_config["token"])
+        else:
+            with open(github_config["privkey_file"]) as fh:
+                privkey = fh.read()
+            client = AppClient(
+                github_config["app_id"], privkey, owner=owner, repositories=[repo]
+            )
+
+        self = cls.__new__(cls)
+        self.owner = owner
+        self.repo = repo
+        self._client = client
+        return self
 
     async def close(self):
         await self._client.close()
@@ -43,7 +115,9 @@ class GithubClient:
     async def __aexit__(self, *excinfo):
         await self.close()
 
-    async def create_branch(self, branch_name: str, from_branch: Optional[str] = None, dry_run: bool = False) -> None:
+    async def create_branch(
+        self, branch_name: str, from_branch: Optional[str] = None, dry_run: bool = False
+    ) -> None:
         """Create a new branch in the repository.
 
         Args:
@@ -54,8 +128,7 @@ class GithubClient:
         """
         # Get the repository ID and source OID in one query
         source_branch = from_branch or "HEAD"
-        info_query = Template(
-            dedent("""
+        info_query = Template(dedent("""
             query getRepoInfo {
               repository(owner: "$owner", name: "$repo") {
                 id
@@ -63,9 +136,10 @@ class GithubClient:
                   oid
                 }
               }
-            }""")
+            }"""))
+        str_info_query = info_query.substitute(
+            owner=self.owner, repo=self.repo, branch=source_branch
         )
-        str_info_query = info_query.substitute(owner=self.owner, repo=self.repo, branch=source_branch)
         repo = (await self._client.execute(str_info_query))["repository"]
 
         if repo.get("object") is None:
@@ -91,11 +165,19 @@ class GithubClient:
         }
 
         verb = "Would create" if dry_run else "Creating"
-        log.debug(f"{verb} {branch_name} on repo {self.repo}[{repo_id}] at {source_branch}@{source_oid}")
+        log.debug(
+            f"{verb} {branch_name} on repo {self.repo}[{repo_id}] at {source_branch}@{source_oid}"
+        )
         if not dry_run:
             await self._client.execute(create_branch_mutation, variables=variables)
 
-    async def commit(self, branch: str, message: str, additions: Optional[Dict[str, str]] = None, deletions: Optional[List[str]] = None) -> None:
+    async def commit(
+        self,
+        branch: str,
+        message: str,
+        additions: Optional[Dict[str, str]] = None,
+        deletions: Optional[List[str]] = None,
+    ) -> None:
         """Commit changes to the given repository and branch.
 
         Args:
@@ -109,7 +191,14 @@ class GithubClient:
         changes = defaultdict(list)
         if additions:
             for name, contents in additions.items():
-                changes["additions"].append({"path": name, "contents": base64.b64encode(contents.encode("utf-8")).decode("utf-8")})
+                changes["additions"].append(
+                    {
+                        "path": name,
+                        "contents": base64.b64encode(contents.encode("utf-8")).decode(
+                            "utf-8"
+                        ),
+                    }
+                )
 
         if deletions:
             changes["deletions"] = [{"path": p} for p in deletions]
@@ -143,9 +232,19 @@ class GithubClient:
             variables["input"]["expectedHeadOid"] = head_oid
             await self._client.execute(commit_query, variables=variables)
 
-        await retry_async(_execute, attempts=3, retry_exceptions=(TransportQueryError,), sleeptime_kwargs={"delay_factor": 0})
+        await retry_async(
+            _execute,
+            attempts=3,
+            retry_exceptions=(TransportQueryError,),
+            sleeptime_kwargs={"delay_factor": 0},
+        )
 
-    async def get_files(self, files: Union[str, List[str]], branch: Optional[str] = None, files_per_request: int = 200) -> Dict[str, Union[str, None]]:
+    async def get_files(
+        self,
+        files: Union[str, List[str]],
+        branch: Optional[str] = None,
+        files_per_request: int = 200,
+    ) -> Dict[str, Union[str, None]]:
         """Get the contents of the specified files.
 
         Args:
@@ -164,28 +263,20 @@ class GithubClient:
         if isinstance(files, str):
             files = [files]
 
-        query = Template(
-            dedent(
-                """
+        query = Template(dedent("""
             query getFileContents {
               repository(owner: "$owner", name: "$repo") {
                   $fields
               }
             }
-            """
-            )
-        )
-        field = Template(
-            dedent(
-                """
+            """))
+        field = Template(dedent("""
             $name: object(expression: "$branch:$file") {
               ... on Blob {
                 text
               }
             }
-            """
-            )
-        )
+            """))
         # Many characters (slashes, dashes, dots, and more) are not supported
         # in graphql key names. Additionally, key names have a maximum length
         # of 320 characters. To avoid running afoul of these things, we map
@@ -207,7 +298,9 @@ class GithubClient:
                 aliases[hash_] = f
                 fields.append(field.substitute(branch=branch, file=f, name=hash_))
 
-            str_query = query.substitute(owner=self.owner, repo=self.repo, fields=",".join(fields))
+            str_query = query.substitute(
+                owner=self.owner, repo=self.repo, fields=",".join(fields)
+            )
 
             contents = (await self._client.execute(str_query))["repository"]
             for k, v in contents.items():
@@ -229,8 +322,7 @@ class GithubClient:
         Returns: The revision of the tip of the given branch.
         """
 
-        oid_query = Template(
-            """
+        oid_query = Template("""
             query getLatestCommit {
               repository(owner: "$owner", name: "$repo") {
                 object(expression: "$branch") {
@@ -238,9 +330,10 @@ class GithubClient:
                 }
               }
             }
-            """
+            """)
+        str_oid_query = oid_query.substitute(
+            owner=self.owner, repo=self.repo, branch=branch
         )
-        str_oid_query = oid_query.substitute(owner=self.owner, repo=self.repo, branch=branch)
 
         repo = (await self._client.execute(str_oid_query))["repository"]
         if "object" not in repo:
@@ -248,7 +341,13 @@ class GithubClient:
 
         return repo["object"]["oid"]
 
-    async def get_file_listing(self, paths: Union[str, List[str]] = "", branch: Optional[str] = None, depth_per_query=5, paths_per_query=1) -> List[str]:
+    async def get_file_listing(
+        self,
+        paths: Union[str, List[str]] = "",
+        branch: Optional[str] = None,
+        depth_per_query=5,
+        paths_per_query=1,
+    ) -> List[str]:
         """Get the recursive file and directory listings of the given path on
         the given branch, `depth_per_query` levels deep at a time.
 
@@ -282,19 +381,15 @@ class GithubClient:
             excess_paths = paths[paths_per_query:]
             paths = paths[:paths_per_query]
 
-        leaf_expr = dedent(
-            """
+        leaf_expr = dedent("""
                     ... on Tree {
                       entries {
                         name
                         type
                       }
                     }
-                    """
-        )
-        recursive_expr = Template(
-            dedent(
-                """
+                    """)
+        recursive_expr = Template(dedent("""
                     ... on Tree {
                       entries {
                         name
@@ -304,9 +399,7 @@ class GithubClient:
                         }
                       }
                     }
-                    """
-            )
-        )
+                    """))
         file_expr = leaf_expr
         for _ in range(depth_per_query - 1):
             file_expr = recursive_expr.substitute(obj_expr=file_expr)
@@ -316,21 +409,21 @@ class GithubClient:
         object_queries = []
         for i, path in enumerate(paths):
             alias = f"path{i}"
-            object_queries.append(f'{alias}: object(expression: "{branch}:{path}") {{ {file_expr} }}')
+            object_queries.append(
+                f'{alias}: object(expression: "{branch}:{path}") {{ {file_expr} }}'
+            )
 
-        query = Template(
-            dedent(
-                """
+        query = Template(dedent("""
             query RepoFiles {
               repository(owner: "$owner", name: "$repo") {
                 $objects
               }
             }
-                """
-            )
-        )
+                """))
 
-        str_query = query.substitute(owner=self.owner, repo=self.repo, objects="\n".join(object_queries))
+        str_query = query.substitute(
+            owner=self.owner, repo=self.repo, objects="\n".join(object_queries)
+        )
 
         # Fetch all of the file listings in `path` up to `depth_per_query`
         resp = await self._client.execute(str_query)
@@ -354,12 +447,16 @@ class GithubClient:
             files.extend(files_)
 
         if refetches:
-            refetch_files = await self.get_file_listing(refetches, branch, depth_per_query, paths_per_query)
+            refetch_files = await self.get_file_listing(
+                refetches, branch, depth_per_query, paths_per_query
+            )
             files.extend(refetch_files)
 
         return files
 
-    def _process_file_listings(self, entries: List[Dict[str, Any]], prefix: Path = Path("")) -> Tuple[List[str], List[Path]]:
+    def _process_file_listings(
+        self, entries: List[Dict[str, Any]], prefix: Path = Path("")
+    ) -> Tuple[List[str], List[Path]]:
         """Process the `entries` from a response from a `get_file_listings` query.
 
         Args:
@@ -385,7 +482,9 @@ class GithubClient:
                 if "object" in entry:
                     # if there's an `object` in the entry it means we've fetched the
                     # directory contents; we just need to pull out its files & refetches
-                    files_, refetches_ = self._process_file_listings(entry["object"].get("entries", []), name)
+                    files_, refetches_ = self._process_file_listings(
+                        entry["object"].get("entries", []), name
+                    )
                     files.extend(files_)
                     refetches.extend(refetches_)
                 else:

@@ -23,7 +23,7 @@ async def do_actions(config, task):
     owner, repo = extract_github_repo_owner_and_name(source_repo)
     actions = task_action_types(config, task)
 
-    async with GithubClient(config["github_config"], owner, repo) as client:
+    async with GithubClient.from_config(config["github_config"], owner, repo) as client:
         if "create_branch" in actions:
             await create_branch(client, task)
         if "version_bump" in actions:

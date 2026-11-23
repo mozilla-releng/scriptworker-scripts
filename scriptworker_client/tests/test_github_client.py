@@ -1,17 +1,23 @@
 import base64
 import hashlib
+import json
 from pathlib import Path
 from string import Template
 from textwrap import dedent
 
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
+import taskcluster.aio
 from aioresponses import CallbackResult
 from gql.transport.exceptions import TransportQueryError
 from graphql import strip_ignored_characters
 from simple_github.client import GITHUB_GRAPHQL_ENDPOINT
+from taskcluster.exceptions import TaskclusterRestFailure
 from yarl import URL
 
-from scriptworker_client.github_client import UnknownBranchError
+from scriptworker_client.github_client import GithubClient, UnknownBranchError
 
 
 @pytest.mark.asyncio
@@ -769,3 +775,121 @@ async def test_get_repository_files_with_initial_subtree(aioresponses, github_cl
             ),
         ).substitute(owner=github_client.owner, repo=github_client.repo)
     }
+
+
+TASKCLUSTER_OPTIONS = {"rootUrl": "https://taskcluster.example.com", "credentials": {"clientId": "worker-client", "accessToken": "worker-access-token"}}
+
+
+def _mock_taskcluster_auth(monkeypatch, **kwargs):
+    client = MagicMock(githubRepoToken=AsyncMock(**kwargs))
+    auth_constructor = MagicMock(return_value=client)
+    monkeypatch.setattr(taskcluster.aio, "Auth", auth_constructor)
+    return auth_constructor, client
+
+
+def _expires_in(**kwargs):
+    return (datetime.now(timezone.utc) + timedelta(**kwargs)).isoformat()
+
+
+def _mock_head_oid(aioresponses, oid="abc"):
+    aioresponses.post(GITHUB_GRAPHQL_ENDPOINT, status=200, payload={"data": {"repository": {"object": {"oid": oid}}}})
+
+
+def _authorization_headers(aioresponses):
+    return [request.kwargs["headers"]["Authorization"] for request in aioresponses.requests[("POST", URL(GITHUB_GRAPHQL_ENDPOINT))]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "app, permissions",
+    [
+        ("write", {"contents": "write"}),
+        ("issue", {"issues": "write", "pull_requests": "read"}),
+    ],
+)
+async def test_taskcluster_app_auth(aioresponses, monkeypatch, caplog, app, permissions):
+    auth_constructor, tc_client = _mock_taskcluster_auth(monkeypatch, return_value={"token": "installation-token", "expires": _expires_in(hours=1)})
+
+    async with GithubClient("Some_Owner", "Some_Repo", app, permissions, TASKCLUSTER_OPTIONS) as client:
+        # Tokens are requested lazily.
+        tc_client.githubRepoToken.assert_not_awaited()
+        _mock_head_oid(aioresponses)
+        assert await client.get_branch_head_oid("main") == "abc"
+
+    auth_constructor.assert_called_once_with(TASKCLUSTER_OPTIONS)
+    tc_client.githubRepoToken.assert_awaited_once_with(app, "some_owner", {"repositories": ["some_repo"], "permissions": permissions})
+    assert _authorization_headers(aioresponses) == ["Bearer installation-token"]
+    assert "installation-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_taskcluster_app_auth_reuses_token(aioresponses, monkeypatch):
+    _, tc_client = _mock_taskcluster_auth(monkeypatch, return_value={"token": "installation-token", "expires": _expires_in(hours=1)})
+
+    async with GithubClient("owner", "repo", "write", {"contents": "write"}, TASKCLUSTER_OPTIONS) as client:
+        for _ in range(2):
+            _mock_head_oid(aioresponses)
+            await client.get_branch_head_oid("main")
+
+    tc_client.githubRepoToken.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_taskcluster_app_auth_refreshes_expiring_token(aioresponses, monkeypatch):
+    _, tc_client = _mock_taskcluster_auth(
+        monkeypatch,
+        side_effect=[
+            {"token": "first-token", "expires": _expires_in(minutes=1)},
+            {"token": "second-token", "expires": _expires_in(hours=1)},
+        ],
+    )
+
+    async with GithubClient("owner", "repo", "write", {"contents": "write"}, TASKCLUSTER_OPTIONS) as client:
+        for _ in range(2):
+            _mock_head_oid(aioresponses)
+            await client.get_branch_head_oid("main")
+
+    assert tc_client.githubRepoToken.await_count == 2
+    assert _authorization_headers(aioresponses) == ["Bearer first-token", "Bearer second-token"]
+
+
+@pytest.mark.asyncio
+async def test_taskcluster_app_auth_permission_failure(monkeypatch):
+    _, tc_client = _mock_taskcluster_auth(monkeypatch, side_effect=TaskclusterRestFailure("forbidden", None, status_code=403))
+    async with GithubClient("owner", "repo", "write", {"contents": "write"}, TASKCLUSTER_OPTIONS) as client:
+        with pytest.raises(TaskclusterRestFailure):
+            await client.get_branch_head_oid("main")
+    tc_client.githubRepoToken.assert_awaited_once()
+
+
+def test_taskcluster_app_auth_empty_permissions(monkeypatch):
+    _mock_taskcluster_auth(monkeypatch)
+    with pytest.raises(ValueError, match="'permissions' must not be empty"):
+        GithubClient("owner", "repo", "write", {}, TASKCLUSTER_OPTIONS)
+
+
+@pytest.mark.asyncio
+async def test_taskcluster_app_auth_from_config(aioresponses, monkeypatch):
+    auth_constructor, tc_client = _mock_taskcluster_auth(monkeypatch, return_value={"token": "installation-token", "expires": _expires_in(hours=1)})
+    config = {"github_app": "write", "github_app_permissions": {"contents": "write"}, "taskcluster_options": TASKCLUSTER_OPTIONS}
+
+    async with GithubClient.from_config(config, "owner", "repo") as client:
+        _mock_head_oid(aioresponses)
+        await client.get_branch_head_oid("main")
+
+    auth_constructor.assert_called_once_with(TASKCLUSTER_OPTIONS)
+    tc_client.githubRepoToken.assert_awaited_once_with("write", "owner", {"repositories": ["repo"], "permissions": {"contents": "write"}})
+    assert _authorization_headers(aioresponses) == ["Bearer installation-token"]
+
+
+@pytest.mark.asyncio
+async def test_static_token_auth(aioresponses, monkeypatch, caplog):
+    auth_constructor, _ = _mock_taskcluster_auth(monkeypatch)
+
+    async with GithubClient.from_config({"token": "static-token"}, "owner", "repo") as client:
+        _mock_head_oid(aioresponses)
+        await client.get_branch_head_oid("main")
+
+    auth_constructor.assert_not_called()
+    assert _authorization_headers(aioresponses) == ["Bearer static-token"]
+    assert "static-token" not in caplog.text

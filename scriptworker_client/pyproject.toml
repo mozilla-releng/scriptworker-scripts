@@ -17,7 +17,7 @@ dependencies = [
     "immutabledict",
     "jsonschema",
     "PyYAML",
-    "simple-github",
+    "simple-github[taskcluster]",
 ]
 
 [dependency-groups]

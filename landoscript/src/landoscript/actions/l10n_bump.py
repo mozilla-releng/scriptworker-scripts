@@ -61,7 +61,7 @@ async def run(
 
         l10n_owner, l10n_repo = extract_github_repo_owner_and_name(l10n_repo_url)
 
-        async with GithubClient(github_config, l10n_owner, l10n_repo) as l10n_github_client:
+        async with GithubClient.from_config(github_config, l10n_owner, l10n_repo) as l10n_github_client:
             # fetch initial files from github
             platform_config_files = [pc.path for pc in bump_config.platform_configs]
             files = [bump_config.path, *platform_config_files]

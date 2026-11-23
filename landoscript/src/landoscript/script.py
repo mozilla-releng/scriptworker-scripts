@@ -74,7 +74,7 @@ async def process_actions(session, context, owner, repo, public_artifact_dir, br
 
     lando_actions: list[lando.LandoAction] = []
 
-    async with GithubClient(context.config["github_config"], owner, repo) as gh_client:
+    async with GithubClient.from_config(context.config["github_config"], owner, repo) as gh_client:
         for action in payload["actions"]:
             log.info(f"processing action: {action}")
 
