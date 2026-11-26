@@ -15,6 +15,13 @@ def _make_tar(path, members):
             if linkname == "dir":
                 info.type = tarfile.DIRTYPE
                 tar.addfile(info)
+            elif linkname == "fifo":
+                info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+            elif isinstance(linkname, tuple):
+                info.type = tarfile.SYMTYPE
+                info.linkname = linkname[1]
+                tar.addfile(info)
             elif linkname is not None:
                 info.type = tarfile.LNKTYPE
                 info.linkname = linkname
@@ -56,5 +63,53 @@ def test_check_and_extract_tar_archive_refuses_outside_links(tmp_path, linkname)
     tar_path = tmp_path / "flatpak.tar.xz"
     _make_tar(tar_path, [("repo", "dir"), ("repo/config", None), ("repo/link", linkname)])
 
-    with pytest.raises(tarfile.FilterError):
+    with pytest.raises(TaskVerificationError):
         check_and_extract_tar_archive(None, str(tar_path))
+
+    assert os.listdir(tmp_path) == ["flatpak.tar.xz"]
+
+
+def test_check_and_extract_tar_archive_internal_symlink(tmp_path):
+    tar_path = tmp_path / "flatpak.tar.xz"
+    _make_tar(tar_path, [("repo", "dir"), ("repo/config", None), ("repo/alias", ("symlink", "config"))])
+
+    flatpak_path = check_and_extract_tar_archive(None, str(tar_path))
+
+    assert os.readlink(os.path.join(flatpak_path, "alias")) == "config"
+
+
+@pytest.mark.parametrize(
+    "members",
+    (
+        [("repo/link", "repo/config")],
+        [("repo/pipe", "fifo")],
+        [("repo/config", None)],
+        [("repo/evil", ("symlink", "/etc"))],
+        [("repo/evil", ("symlink", "../.."))],
+        [("repo/evil", ("symlink", ".."))],
+        [("repo/lnk", ("symlink", "objects")), ("repo/lnk/x", None)],
+        [("repo/d/y", ("symlink", "../a")), ("repo/x", ("symlink", "d/y/../../../q"))],
+        [("repo/a/../../evil", None)],
+        [("repo/l0", ("symlink", "objects"))] + [(f"repo/l{i}", ("symlink", f"l{i - 1}/../l{i - 1}")) for i in range(1, 100)],
+    ),
+    ids=(
+        "hardlink",
+        "fifo",
+        "duplicate",
+        "absolute-symlink",
+        "escaping-symlink",
+        "symlink-to-top",
+        "under-symlink",
+        "symlink-chain",
+        "dotdot-name",
+        "symlink-doubling",
+    ),
+)
+def test_check_and_extract_tar_archive_refuses_members(tmp_path, members):
+    tar_path = tmp_path / "flatpak.tar.xz"
+    _make_tar(tar_path, [("repo", "dir"), ("repo/config", None), ("repo/objects", "dir")] + members)
+
+    with pytest.raises(TaskVerificationError):
+        check_and_extract_tar_archive(None, str(tar_path))
+
+    assert os.listdir(tmp_path) == ["flatpak.tar.xz"]
