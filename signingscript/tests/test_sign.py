@@ -1544,8 +1544,13 @@ async def test_authenticode_sign_zip(tmpdir, mocker, context, fmt, use_comment):
     test_file = os.path.join(tmpdir, "windows.zip")
     shutil.copyfile(os.path.join(TEST_DATA_DIR, "windows.zip"), test_file)
 
+    with zipfile.ZipFile(test_file) as z:
+        orig_contents = {name: z.read(name) for name in z.namelist()}
+
     async def mocked_autograph(context, from_, fmt, keyid):
         return b""
+
+    signed = []
 
     async def mocked_winsign(infile, outfile, digest_algo, certs, signer, cafile, comment=None, **kwargs):
         if infile.endswith(".msi") and use_comment:
@@ -1553,12 +1558,15 @@ async def test_authenticode_sign_zip(tmpdir, mocker, context, fmt, use_comment):
         else:
             assert comment is None
         await signer("", "")
-        shutil.copyfile(infile, outfile)
+        with open(infile, "rb") as fh:
+            signed.append((infile, fh.read()))
+        with open(outfile, "wb") as fh:
+            fh.write(b"signed")
         return True
 
     def mocked_issigned(filename):
-        if filename.endswith("signed.exe"):
-            return True
+        with open(filename, "rb") as fh:
+            return fh.read() == orig_contents["signed.exe"]
 
     mocker.patch.object(sign, "retry_async", new=fake_retry_async)
     mocker.patch.object(winsign.sign, "sign_file", mocked_winsign)
@@ -1567,7 +1575,81 @@ async def test_authenticode_sign_zip(tmpdir, mocker, context, fmt, use_comment):
 
     result = await sign.sign_authenticode(context, test_file, fmt, authenticode_comment=comment)
     assert result == test_file
-    assert os.path.exists(result)
+    # The files to sign are written to temp files that keep their extension
+    assert sorted((os.path.splitext(infile)[1], contents) for infile, contents in signed) == [
+        (".exe", orig_contents["helper.exe"]),
+        (".msi", orig_contents["unsigned.msi"]),
+    ]
+    for infile, _ in signed:
+        assert os.path.dirname(os.path.dirname(infile)) == context.config["work_dir"]
+        assert re.fullmatch(r"member\d+\.(exe|msi)", os.path.basename(infile))
+    assert [(info.filename, data) for info, data in read_test_zipfile(result)] == [
+        ("helper.exe", b"signed"),
+        ("unsigned.msi", b"signed"),
+        ("signed.exe", orig_contents["signed.exe"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_authenticode_sign_zip_output(context, mocker):
+    """Check the members and metadata of the signed zipfile."""
+    entries = [
+        ("firefox/", b"", 0o40755, zipfile.ZIP_STORED),
+        ("./firefox/firefox.exe", b"firefox", 0o100755, zipfile.ZIP_STORED),
+        ("firefox/xul.dll", b"xul", 0o100644, zipfile.ZIP_DEFLATED),
+        ("firefox/msvcp140.dll", b"msvc", 0o100644, zipfile.ZIP_DEFLATED),
+        ("firefox/omni.ja", b"omni", 0o100644, zipfile.ZIP_STORED),
+        ("firefox/empty/", b"", 0o40700, zipfile.ZIP_STORED),
+    ]
+    path = make_test_zipfile(os.path.join(context.config["work_dir"], "target.zip"), entries)
+    calls = []
+
+    async def fake_sign_authenticode_file(context, orig_path, fmt, *, authenticode_comment=None):
+        with open(orig_path, "rb") as fh:
+            data = fh.read()
+        calls.append({"from": orig_path, "contents": data, "comment": authenticode_comment})
+        with open(orig_path + "-new", "wb") as fh:
+            fh.write(b"signed " + data)
+        os.rename(orig_path + "-new", orig_path)
+        return True
+
+    mocker.patch.object(sign, "sign_authenticode_file", new=fake_sign_authenticode_file)
+    start = time.localtime(time.time() - 2)[:6]
+
+    assert await sign.sign_authenticode(context, path, "autograph_authenticode_sha2", authenticode_comment="comment") == path
+
+    assert sorted(call["contents"] for call in calls) == [b"firefox", b"xul"]
+    assert all(call["comment"] == "comment" for call in calls)
+    umask = get_umask()
+    file_attr = (0o100000 | (0o666 & ~umask)) << 16
+    dir_attr = (0o40000 | (0o777 & ~umask)) << 16 | 0x10
+    infos = read_test_zipfile(path)
+    assert [(info.filename, data) for info, data in infos] == [
+        ("firefox/", b""),
+        ("firefox/firefox.exe", b"signed firefox"),
+        ("firefox/xul.dll", b"signed xul"),
+        ("firefox/msvcp140.dll", b"msvc"),
+        ("firefox/omni.ja", b"omni"),
+        ("firefox/empty/", b""),
+    ]
+    for info, _ in infos:
+        assert info.date_time >= start
+        if info.is_dir():
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_STORED, dir_attr)
+        else:
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_DEFLATED, file_attr)
+
+
+@pytest.mark.asyncio
+async def test_authenticode_sign_zip_refuses_nothing_to_sign(context, mocker):
+    path = make_test_zipfile(os.path.join(context.config["work_dir"], "target.zip"), [("msvcp140.dll", b"msvc", 0o100644, zipfile.ZIP_DEFLATED)])
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    mocker.patch.object(sign, "sign_authenticode_file", new=die)
+    with pytest.raises(SigningScriptError):
+        await sign.sign_authenticode(context, path, "autograph_authenticode_sha2")
+    with open(path, "rb") as fh:
+        assert fh.read() == orig_contents
 
 
 @pytest.mark.asyncio
@@ -1775,7 +1857,8 @@ async def test_authenticode_sign_single_file(tmpdir, mocker, context):
     context.config["authenticode_timestamp_style"] = None
     context.config["authenticode_timestamp_url"] = None
 
-    await sign._extract_zipfile(context, os.path.join(TEST_DATA_DIR, "windows.zip"), tmp_dir=tmpdir)
+    with zipfile.ZipFile(os.path.join(TEST_DATA_DIR, "windows.zip")) as z:
+        z.extractall(tmpdir)
     test_file = os.path.join(tmpdir, "helper.exe")
 
     async def mocked_autograph(context, from_, fmt, keyid):
@@ -1808,7 +1891,8 @@ async def test_authenticode_sign_keyids(tmpdir, mocker, context, keyid):
     context.config["authenticode_timestamp_style"] = None
     context.config["authenticode_timestamp_url"] = None
 
-    await sign._extract_zipfile(context, os.path.join(TEST_DATA_DIR, "windows.zip"), tmp_dir=tmpdir)
+    with zipfile.ZipFile(os.path.join(TEST_DATA_DIR, "windows.zip")) as z:
+        z.extractall(tmpdir)
     test_file = os.path.join(tmpdir, "helper.exe")
 
     async def mocked_autograph(context, from_, fmt, k_id):
@@ -1846,7 +1930,8 @@ async def test_authenticode_sign_ev(tmpdir, mocker, context, keyid):
     context.config["authenticode_timestamp_style"] = None
     context.config["authenticode_timestamp_url"] = None
 
-    await sign._extract_zipfile(context, os.path.join(TEST_DATA_DIR, "windows.zip"), tmp_dir=tmpdir)
+    with zipfile.ZipFile(os.path.join(TEST_DATA_DIR, "windows.zip")) as z:
+        z.extractall(tmpdir)
     test_file = os.path.join(tmpdir, "helper.exe")
 
     async def mocked_autograph(context, from_, fmt, k_id):

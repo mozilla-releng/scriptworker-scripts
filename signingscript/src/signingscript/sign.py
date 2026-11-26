@@ -32,7 +32,6 @@ from signingscript.archive import (
     _create_zipfile,
     _extract_tarfile,
     _extract_tarfile_members,
-    _extract_zipfile,
     _extract_zipfile_members,
     _get_tarfile_compression,
     _get_tarfile_listing,
@@ -1450,8 +1449,9 @@ async def sign_authenticode(context, orig_path, fmt, *, authenticode_comment=Non
 
     Supported formats are a single file or a zip.
 
-    If a zip is passed in, extract it and only sign unsigned files that don't
-    match certain patterns (see `_should_sign_windows`). Then recreate the zip.
+    If a zip is passed in, only sign unsigned files that don't match certain
+    patterns (see `_should_sign_windows`). Only those files are written to
+    disk; then the zip is rewritten with the signed files.
 
     Args:
         context (Context): the signing context
@@ -1466,27 +1466,34 @@ async def sign_authenticode(context, orig_path, fmt, *, authenticode_comment=Non
 
     """
     _, file_extension = os.path.splitext(orig_path)
-    # This will get cleaned up when we nuke `work_dir`. Clean up at that point
-    # rather than immediately after `sign_signcode`, to optimize task runtime
-    # speed over disk space.
-    tmp_dir = None
-    # Extract the zipfile
     if file_extension == ".zip":
+        # This will get cleaned up when we nuke `work_dir`. Clean up at that point
+        # rather than immediately after `sign_signcode`, to optimize task runtime
+        # speed over disk space.
         tmp_dir = tempfile.mkdtemp(prefix="zip", dir=context.config["work_dir"])
-        files = await _extract_zipfile(context, orig_path, tmp_dir=tmp_dir)
+        listing = _get_zipfile_listing(orig_path)
+        files = list(listing.names.values())
+        to_sign = {}
+        for index, name in listing.files.items():
+            if _should_sign_windows(name):
+                # Keep the extension, which `_should_sign_windows` limits to a
+                # few known ones: signing depends on it.
+                to_sign[index] = os.path.join(tmp_dir, "member{}{}".format(index, os.path.splitext(name)[1]))
     else:
         files = [orig_path]
-    files_to_sign = [file for file in files if _should_sign_windows(file)]
-    if not files_to_sign:
+        to_sign = {None: orig_path} if _should_sign_windows(orig_path) else {}
+    if not to_sign:
         raise SigningScriptError("Did not find any files to sign, all files: {}".format(files))
+    if file_extension == ".zip":
+        _extract_zipfile_members(orig_path, listing, to_sign)
 
     # Sign the appropriate inner files
-    tasks = [asyncio.create_task(sign_authenticode_file(context, file_, fmt, authenticode_comment=authenticode_comment)) for file_ in files_to_sign]
+    tasks = [asyncio.create_task(sign_authenticode_file(context, file_, fmt, authenticode_comment=authenticode_comment)) for file_ in to_sign.values()]
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
     [f.result() for f in done]
     if file_extension == ".zip":
-        # Recreate the zipfile
-        await _create_zipfile(context, orig_path, files, tmp_dir=tmp_dir)
+        # Rewrite the zipfile
+        _repack_zipfile(orig_path, listing, tmp_dir, replacements=to_sign)
     return orig_path
 
 
