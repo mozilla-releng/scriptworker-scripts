@@ -35,9 +35,7 @@ from signingscript.archive import (
     _extract_zipfile,
     _extract_zipfile_members,
     _get_tarfile_compression,
-    _get_tarfile_files,
     _get_tarfile_listing,
-    _get_zipfile_files,
     _get_zipfile_listing,
     _repack_tarfile,
     _repack_zipfile,
@@ -396,8 +394,11 @@ async def sign_omnija_zip(context, orig_path, fmt):
     """Sign the internals of a zipfile with the omnija key for all omni.ja files.
 
     Extract the files to sign, then sign them with autograph, recreating the omni.ja
-    from the original to preserve performance tweeks but adding signing info,
-    Then append the sigfiles to the zipfile.
+    from the original to preserve performance tweeks but adding signing info.
+    Then rewrite the zipfile with the signed files.
+
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original zipfile.
 
     Args:
         context (Context): the signing context
@@ -412,19 +413,18 @@ async def sign_omnija_zip(context, orig_path, fmt):
     # rather than immediately after `sign_omnija`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="ojzip", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_zipfile_files(orig_path)
-    files_to_sign = _get_omnija_signing_files(all_files)
+    listing = _get_zipfile_listing(orig_path)
+    files_to_sign = _get_omnija_signing_files(list(listing.regular.values()))
     log.debug("Omnija files to sign: %s", files_to_sign)
     if files_to_sign:
-        all_files = await _extract_zipfile(context, orig_path, tmp_dir=tmp_dir)
-        files_to_sign = _get_omnija_signing_files(all_files)
+        to_extract = {listing.indexes[name]: os.path.join(tmp_dir, f"member{listing.indexes[name]}") for name in files_to_sign}
+        _extract_zipfile_members(orig_path, listing, to_extract)
         tasks = []
         # Sign the appropriate inner files
-        for from_, _ in files_to_sign.items():
+        for from_ in to_extract.values():
             tasks.append(asyncio.ensure_future(sign_omnija_with_autograph(context, from_, fmt)))
         await raise_future_exceptions(tasks)
-        await _create_zipfile(context, orig_path, all_files, mode="w", tmp_dir=tmp_dir)
+        _repack_zipfile(orig_path, listing, tmp_dir, replacements=to_extract)
     return orig_path
 
 
@@ -435,7 +435,10 @@ async def sign_omnija_tar(context, orig_path, fmt):
 
     Extract the files to sign, then sign them with autograph, recreating the omni.ja
     from the original to preserve performance tweeks but adding signing info.
-    Then recreate the tarball.
+    Then rewrite the tarball with the signed files.
+
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original tarball, as in `sign_widevine_tar`.
 
     Args:
         context (Context): the signing context
@@ -447,28 +450,24 @@ async def sign_omnija_tar(context, orig_path, fmt):
 
     """
     _, compression = os.path.splitext(orig_path)
+    compression = _get_tarfile_compression(compression)
     # This will get cleaned up when we nuke `work_dir`. Clean up at that point
     # rather than immediately after `sign_widevine`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="ojtar", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_tarfile_files(orig_path, compression)
-    files_to_sign = _get_omnija_signing_files(all_files)
+    listing = _get_tarfile_listing(orig_path, compression)
+    # Only regular files are signed: symlinks are repacked as they are
+    files_to_sign = _get_omnija_signing_files(list(listing.regular.values()))
     log.debug("Omnija files to sign: %s", files_to_sign)
     if files_to_sign:
-        # Extract all files so we can create `precomplete` with the full
-        # file list
-        all_files = await _extract_tarfile(context, orig_path, compression, tmp_dir=tmp_dir)
-        files_to_sign = _get_omnija_signing_files(all_files)
+        to_extract = {listing.indexes[name]: os.path.join(tmp_dir, f"member{listing.indexes[name]}") for name in files_to_sign}
+        _extract_tarfile_members(orig_path, compression, to_extract)
         tasks = []
         # Sign the appropriate inner files
-        for from_, _ in files_to_sign.items():
-            # Only sign regular files
-            if os.path.islink(from_) or not os.path.isfile(from_):
-                continue
+        for from_ in to_extract.values():
             tasks.append(asyncio.ensure_future(sign_omnija_with_autograph(context, from_, fmt)))
         await raise_future_exceptions(tasks)
-        await _create_tarfile(context, orig_path, all_files, compression, tmp_dir=tmp_dir)
+        _repack_tarfile(orig_path, compression, listing, tmp_dir, replacements=to_extract)
     return orig_path
 
 

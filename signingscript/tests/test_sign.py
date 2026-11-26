@@ -1222,7 +1222,21 @@ async def test_gpg_autograph(context, mocker, tmp_path):
         result = await sign.sign_gpg_with_autograph(context, tmp, "gpg")
 
 
-# sign_omnija {{{1  -- 537
+# sign_omnija {{{1
+def fake_omnija_signer(calls):
+    """Return a fake `sign_omnija_with_autograph`, recording its calls in `calls`."""
+
+    async def fake(context, from_, fmt):
+        with open(from_, "rb") as fh:
+            data = fh.read()
+        calls.append({"from": from_, "contents": data, "fmt": fmt})
+        with open(from_, "wb") as fh:
+            fh.write(b"signed " + data)
+        return from_
+
+    return fake
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "filename,raises,nofiles",
@@ -1231,45 +1245,127 @@ async def test_gpg_autograph(context, mocker, tmp_path):
         ("foo.dmg", True, False),
         ("foo.zip", False, False),
         ("foo.tar.bz2", False, False),
+        ("foo.tar.gz", False, False),
+        ("foo.tar.xz", False, False),
         ("foo.zip", False, True),
         ("foo.tar.bz2", False, True),
     ),
 )
 async def test_sign_omnija(context, mocker, filename, raises, nofiles):
     fmt = "autograph_omnija"
-    files = ["isdir/omni.ja", "firefox/omni.ja", "firefox/browser/omni.ja", "z/blah", "ignore"]
+    files = ["isdir/omni.ja/", "firefox/omni.ja", "firefox/browser/omni.ja", "z/blah", "ignore"]
     if nofiles:
         # Don't have any omni.ja
         files = ["z/blah", "ignore"]
-
-    async def fake_filelist(*args, **kwargs):
-        return files
-
-    async def fake_unzip(_, f, **kwargs):
-        assert f.endswith(".zip")
-        return files
-
-    async def fake_untar(_, f, comp, **kwargs):
-        assert f.endswith(".tar.{}".format(comp.lstrip(".")))
-        return files
-
-    def fake_isfile(path):
-        return "isdir" not in path
-
-    mocker.patch.object(sign, "_get_tarfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_tarfile", new=fake_untar)
-    mocker.patch.object(sign, "_get_zipfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_zipfile", new=fake_unzip)
-    mocker.patch.object(sign, "sign_omnija_with_autograph", new=noop_async)
-    mocker.patch.object(sign, "_create_tarfile", new=noop_async)
-    mocker.patch.object(sign, "_create_zipfile", new=noop_async)
-    mocker.patch.object(os.path, "isfile", new=fake_isfile)
+    path = os.path.join(context.config["work_dir"], filename)
+    if filename.endswith(".zip"):
+        make_zipfile(path, files, contents=b"contents")
+    elif ".tar." in filename:
+        make_test_tarfile(path, [(f, "dir", None, 0o755) if f.endswith("/") else (f, "file", b"contents", 0o644) for f in files])
+    calls = []
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_omnija_signer(calls))
 
     if raises:
         with pytest.raises(SigningScriptError):
-            await sign.sign_omnija(context, filename, fmt)
+            await sign.sign_omnija(context, path, fmt)
+        return
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    assert await sign.sign_omnija(context, path, fmt) == path
+    assert_signed_in_tmp_dir(context, calls)
+    if nofiles:
+        assert calls == []
+        with open(path, "rb") as fh:
+            assert fh.read() == orig_contents
+        return
+    assert len(calls) == 2
+    assert all(call["fmt"] == fmt for call in calls)
+    if filename.endswith(".zip"):
+        contents = {info.filename: data for info, data in read_test_zipfile(path)}
     else:
-        await sign.sign_omnija(context, filename, fmt)
+        contents = {member.name: data for member, data in read_test_tarfile(path)}
+    assert contents["firefox/omni.ja"] == contents["firefox/browser/omni.ja"] == b"signed contents"
+    assert contents["z/blah"] == b"contents"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compression", ("gz", "bz2", "xz"))
+async def test_sign_omnija_tar_output(context, mocker, compression):
+    """Check the members and metadata of the signed tarball."""
+    entries = [
+        ("./", "dir", None, 0o755),
+        ("./firefox/", "dir", None, 0o755),
+        ("./firefox/omni.ja", "file", b"omni", 0o666),
+        ("./firefox/firefox", "file", b"firefox", 0o4755),
+        ("./firefox/browser/", "dir", None, 0o755),
+        ("./firefox/browser/omni.ja", "file", b"browser omni", 0o600),
+        ("./firefox/link.ja", "symlink", "omni.ja", 0o777),
+        ("./firefox/dirlink", "symlink", "browser", 0o777),
+        # a symlink called omni.ja is repacked as it is, and doesn't sign the file it points to
+        ("./firefox/other/omni.ja", "symlink", "../real.ja", 0o777),
+        ("./firefox/real.ja", "file", b"real", 0o644),
+    ]
+    path = make_test_tarfile(os.path.join(context.config["work_dir"], f"target.tar.{compression}"), entries)
+    calls = []
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_omnija_signer(calls))
+    start = time.time()
+
+    assert await sign.sign_omnija(context, path, "autograph_omnija") == path
+
+    assert_signed_in_tmp_dir(context, calls)
+    assert sorted(call["contents"] for call in calls) == [b"browser omni", b"omni"]
+    # name, type, mode, linkname, contents, whether the mtime is new
+    expected = [
+        ("firefox/omni.ja", tarfile.REGTYPE, 0o644, "", b"signed omni", True),
+        ("firefox/firefox", tarfile.REGTYPE, 0o755, "", b"firefox", False),
+        ("firefox/browser/omni.ja", tarfile.REGTYPE, 0o600, "", b"signed browser omni", True),
+        ("firefox/link.ja", tarfile.SYMTYPE, 0o777, "omni.ja", None, True),
+        ("firefox/other/omni.ja", tarfile.SYMTYPE, 0o777, "../real.ja", None, True),
+        ("firefox/real.ja", tarfile.REGTYPE, 0o644, "", b"real", False),
+    ]
+    members = read_test_tarfile(path)
+    assert [(m.name, m.type, m.mode, m.linkname, data) for m, data in members] == [e[:5] for e in expected]
+    for (member, _), (*_, new_mtime) in zip(members, expected):
+        assert (member.uid, member.gid, member.uname, member.gname) == (0, 0, "", "")
+        if new_mtime:
+            assert member.mtime >= int(start)
+        else:
+            assert member.mtime == ARCHIVE_MTIME
+
+
+@pytest.mark.asyncio
+async def test_sign_omnija_zip_output(context, mocker):
+    """Check the members and metadata of the signed zipfile."""
+    entries = [
+        ("firefox/", b"", 0o40755, zipfile.ZIP_STORED),
+        ("firefox/omni.ja", b"omni" * 100, 0o100755, zipfile.ZIP_STORED),
+        ("./firefox/firefox.exe", b"firefox", 0o100755, zipfile.ZIP_DEFLATED),
+        ("firefox/browser/omni.ja", b"browser omni", 0o100644, zipfile.ZIP_DEFLATED),
+    ]
+    path = make_test_zipfile(os.path.join(context.config["work_dir"], "target.zip"), entries)
+    calls = []
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_omnija_signer(calls))
+    start = time.localtime(time.time() - 2)[:6]
+
+    assert await sign.sign_omnija(context, path, "autograph_omnija") == path
+
+    assert_signed_in_tmp_dir(context, calls)
+    umask = get_umask()
+    file_attr = (0o100000 | (0o666 & ~umask)) << 16
+    dir_attr = (0o40000 | (0o777 & ~umask)) << 16 | 0x10
+    infos = read_test_zipfile(path)
+    assert [(info.filename, data) for info, data in infos] == [
+        ("firefox/", b""),
+        ("firefox/omni.ja", b"signed " + b"omni" * 100),
+        ("firefox/firefox.exe", b"firefox"),
+        ("firefox/browser/omni.ja", b"signed browser omni"),
+    ]
+    for info, _ in infos:
+        assert info.date_time >= start
+        if info.is_dir():
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_STORED, dir_attr)
+        else:
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_DEFLATED, file_attr)
 
 
 @pytest.mark.asyncio
