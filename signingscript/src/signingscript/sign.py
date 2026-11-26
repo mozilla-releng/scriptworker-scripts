@@ -713,6 +713,72 @@ def _validate_archive_member_names(names):
             raise SigningScriptError("Illegal archive member name: {}".format(name))
 
 
+# _validate_tar_members {{{1
+def _validate_tar_members(members):
+    """Only accept regular files, directories, and symlinks that stay inside the archive.
+
+    Containment shouldn't depend on the details of the extraction filter, so
+    check links ourselves before extracting: no hardlinks or special files, no
+    duplicate names, no members inside a symlinked directory, and every symlink
+    target must resolve, following other symlinks in the archive, to a path
+    inside the archive's top directory.
+
+    Member names must already have passed `_validate_archive_member_names`.
+
+    Args:
+        members (list): the `tarfile.TarInfo` objects for every archive member
+
+    Raises:
+        SigningScriptError: if any member fails these checks.
+
+    """
+
+    def split(path):
+        return tuple(part for part in path.split("/") if part not in ("", "."))
+
+    symlinks = {}
+    seen = set()
+    for member in members:
+        key = split(member.name)
+        if not (member.isreg() or member.isdir() or member.issym()) or (not key and not member.isdir()):
+            raise SigningScriptError("Unsupported archive member: {}".format(member.name))
+        if key in seen:
+            raise SigningScriptError("Duplicate archive member: {}".format(member.name))
+        seen.add(key)
+        if member.issym():
+            symlinks[key] = member.linkname
+
+    for key in seen:
+        if any(key[:i] in symlinks for i in range(1, len(key))):
+            raise SigningScriptError("Archive member inside a symlinked directory: {}".format("/".join(key)))
+
+    # Cap the total number of links followed, like the kernel's MAXSYMLINKS.
+    def resolve(parts, followed):
+        resolved = ()
+        for part in parts:
+            if part == "..":
+                if not resolved:
+                    raise SigningScriptError("Archive symlink points outside the archive")
+                resolved = resolved[:-1]
+                continue
+            resolved += (part,)
+            target = symlinks.get(resolved)
+            if target is not None:
+                if target.startswith("/"):
+                    raise SigningScriptError("Archive symlink has an absolute target")
+                followed[0] += 1
+                if followed[0] > 40:
+                    raise SigningScriptError("Too many levels of symlinks in archive")
+                resolved = resolve(resolved[:-1] + split(target), followed)
+        return resolved
+
+    for key, target in symlinks.items():
+        if not split(target):
+            raise SigningScriptError("Archive symlink {} has an empty target".format("/".join(key)))
+        if not resolve(key, [0]):
+            raise SigningScriptError("Archive symlink {} points at the top of the archive".format("/".join(key)))
+
+
 # _relpath_in_dir {{{1
 def _relpath_in_dir(path, top_dir):
     """Return `path` relative to `top_dir`, refusing paths outside of it.
@@ -805,6 +871,7 @@ async def _get_tarfile_files(from_, compression):
         # name anywhere in the archive means we refuse the archive, and callers
         # select over these names before extracting (bug 2065193).
         _validate_archive_member_names([f.name for f in files])
+        _validate_tar_members(files)
         return [f.name for f in files if f.isfile()]
 
 
@@ -823,6 +890,7 @@ async def _extract_tarfile(context, from_, compression, tmp_dir=None):
             # Validate the whole member list before writing anything, so a bad
             # archive is refused rather than half extracted.
             _validate_archive_member_names(names)
+            _validate_tar_members(t.getmembers())
             t.extractall(path=tmp_dir, filter="data")
             for name in names:
                 # Names are validated above, but check containment of the
