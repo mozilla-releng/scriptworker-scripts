@@ -1,0 +1,10 @@
+{
+  "scopes": [
+    "project:example:github:project:example",
+    "project:example:github:action:comment"
+  ],
+  "payload": {
+    "issueNumber": 42,
+    "body": "Release 1.0 has shipped."
+  }
+}

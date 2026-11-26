@@ -11,6 +11,7 @@ Added
 
  - Add an App-token-only commit action. Branches are allowlisted in the project config, and
    repository paths by ``<prefix>path:<path>`` task scopes.
+ - Add a comment action that comments on issues and pull requests using the ``comment`` GitHub App.
 
 Changed
 ~~~~~~~

@@ -125,7 +125,7 @@ def test_get_github_client_app(monkeypatch, github_client, github_token):
     get_github_client = MagicMock(return_value=client)
     monkeypatch.setattr(github, "get_github_client", get_github_client)
     assert github._get_github_client({"some": "config"}, github_token, "some_owner", "some_repo") is client
-    get_github_client.assert_called_once_with({"some": "config"}, "some_owner", "some_repo")
+    get_github_client.assert_called_once_with({"some": "config"}, "some_owner", "some_repo", "write", {"contents": "write"})
     constructor.from_config.assert_not_called()
 
 

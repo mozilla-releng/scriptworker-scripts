@@ -23,7 +23,7 @@ async def test_commit(monkeypatch, contact, caplog):
     caplog.set_level("INFO")
     await commit_module.commit({"some": "config"}, plan)
     if contact:
-        constructor.assert_called_once_with({"some": "config"}, "owner", "repo")
+        constructor.assert_called_once_with({"some": "config"}, "owner", "repo", "write", {"contents": "write"})
         client.__aenter__.return_value.commit.assert_awaited_once_with("main", "Update\n\nBody", {"version.txt": b"\xff"}, ["old.txt"])
         client.__aexit__.assert_awaited_once()
     else:

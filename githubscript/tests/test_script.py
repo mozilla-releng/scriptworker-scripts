@@ -113,7 +113,9 @@ def test_get_default_config():
     assert script.get_default_config() == {
         "work_dir": os.path.join(parent_dir, "work_dir"),
         "verbose": False,
-        "schema_files": {action: os.path.join(os.path.dirname(script.__file__), "data", f"{action}_task_schema.json") for action in ("release", "commit")},
+        "schema_files": {
+            action: os.path.join(os.path.dirname(script.__file__), "data", f"{action}_task_schema.json") for action in ("release", "commit", "comment")
+        },
     }
 
 
@@ -151,3 +153,20 @@ async def test_commit_dispatch(monkeypatch):
     verify.assert_called_once_with(config, task, schema_key="schema_files.commit")
     prepare.assert_called_once_with(project, task["payload"], config, "myproject", ["version.txt", "l10n/*"])
     commit.assert_awaited_once_with(config, prepare.return_value)
+
+
+@pytest.mark.asyncio
+async def test_comment_dispatch(monkeypatch):
+    project = {"allowed_actions": ["comment"]}
+    config = {"github_projects": {"myproject": project}, "taskcluster_scope_prefixes": ["github:"]}
+    task = {"scopes": ["github:project:myproject", "github:action:comment"], "payload": {}}
+    verify = MagicMock()
+    prepare = MagicMock(return_value={"contact_github": True})
+    comment = AsyncMock()
+    monkeypatch.setattr(script, "verify_task_schema", verify)
+    monkeypatch.setattr(script, "get_comment_config", prepare)
+    monkeypatch.setattr(script, "comment", comment)
+    await script.async_main(config, task)
+    verify.assert_called_once_with(config, task, schema_key="schema_files.comment")
+    prepare.assert_called_once_with(project, task["payload"], "myproject")
+    comment.assert_awaited_once_with(config, prepare.return_value)

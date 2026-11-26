@@ -7,8 +7,10 @@ import os
 from scriptworker_client.client import sync_main, verify_task_schema
 from scriptworker_client.exceptions import TaskError, TaskVerificationError
 
+from githubscript.actions.comment import comment
 from githubscript.actions.commit import commit
 from githubscript.actions.release import release
+from githubscript.comment_config import get_comment_config
 from githubscript.commit_config import get_commit_config
 from githubscript.release_config import get_release_config
 from githubscript.task import check_action_is_allowed, extract_common_scope_prefix, get_action, get_allowed_paths, get_github_project
@@ -49,6 +51,10 @@ async def async_main(config, task):
         commit_config = get_commit_config(project_config, task["payload"], config, project, get_allowed_paths(task, prefix))
         _warn_contact_github(bool(commit_config.get("contact_github")))
         await commit(config, commit_config)
+    elif action == "comment":
+        comment_config = get_comment_config(project_config, task["payload"], project)
+        _warn_contact_github(bool(comment_config.get("contact_github")))
+        await comment(config, comment_config)
     else:
         raise NotImplementedError(f'Action "{action}" is not supported')
 
@@ -67,7 +73,7 @@ def get_default_config():
     return {
         "work_dir": os.path.join(parent_dir, "work_dir"),
         "verbose": False,
-        "schema_files": {action: os.path.join(os.path.dirname(__file__), "data", f"{action}_task_schema.json") for action in ("release", "commit")},
+        "schema_files": {action: os.path.join(os.path.dirname(__file__), "data", f"{action}_task_schema.json") for action in ("release", "commit", "comment")},
     }
 
 

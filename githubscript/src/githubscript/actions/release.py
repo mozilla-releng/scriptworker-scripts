@@ -10,6 +10,10 @@ from githubscript.actions import get_github_client
 
 log = logging.getLogger(__name__)
 
+# The GitHub App, as registered in Taskcluster.
+GITHUB_APP = "write"
+GITHUB_APP_PERMISSIONS = {"contents": "write"}
+
 
 async def release(config, release_config):
     if not release_config["contact_github"]:
@@ -45,7 +49,7 @@ def _get_github_client(config, github_token, owner, repo):
     if github_token:
         log.warning("Per-project GitHub tokens are deprecated; remove `github_token` to use the GitHub App instead.")
         return GithubClient.from_config({"token": github_token}, owner, repo)
-    return get_github_client(config, owner, repo)
+    return get_github_client(config, owner, repo, GITHUB_APP, GITHUB_APP_PERMISSIONS)
 
 
 async def _get_release(client, git_tag):

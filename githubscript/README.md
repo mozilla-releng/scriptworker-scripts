@@ -33,15 +33,20 @@ There are many values to edit. Example values should give you a hint about what 
 
 Each project's `github_token`, when set, takes precedence and produces a
 deprecation warning. Without it, githubscript requests one-hour GitHub App
-installation tokens from Taskcluster's `auth.githubRepoToken`, using the `write`
-app (see `GITHUB_APP` in `githubscript/actions/__init__.py`) and the worker's
-Taskcluster credentials (`taskcluster_root_url`, `taskcluster_client_id` and
-`taskcluster_access_token`). If a token can't be obtained, the task fails
+installation tokens from Taskcluster's `auth.githubRepoToken`, using the GitHub
+App each action declares (`GITHUB_APP` in `githubscript/actions/*.py`) and the
+worker's Taskcluster credentials (`taskcluster_root_url`,
+`taskcluster_client_id` and `taskcluster_access_token`). If a token can't be obtained, the task fails
 without falling back to a PAT.
 
-The worker's client, not the task, needs the scope
-`auth:github-repo-token:write/<owner>/<repo>:contents:write`, all lowercase.
-Don't grant this scope to tasks or repository roles: any task holding it could
+The worker's client, not the task, needs a scope for each app it uses, all
+lowercase:
+
+* `auth:github-repo-token:write/<owner>/<repo>:contents:write` for releases and
+  commits.
+* `auth:github-repo-token:comment/<owner>/<repo>:issues:write` for comments.
+
+Don't grant these scopes to tasks or repository roles: any task holding it could
 request a token directly and bypass githubscript's checks.
 The token is restricted to the project's repository.
 Projects with `contact_github: false` skip token requests and GitHub requests.
@@ -116,3 +121,16 @@ paths to remove. `githubOwner` and `githubRepoName` work with the project's
 `allow_github_repo_override` setting, and must match the scope project.
 Multiline messages use the first line as the headline and the remainder as body.
 With `contact_github: false`, the worker validates and logs the planned commit.
+
+#### Comment action
+
+The `<prefix>action:comment` scope comments on an issue or pull request. The
+project must explicitly include `comment` in `allowed_actions`. Comments
+authenticate with the `comment` GitHub App, requesting `issues: write`, and
+never use `github_token`.
+
+See [the comment task example](examples/comment_task.example.json). The payload
+requires `issueNumber` and `body` (at most 65536 characters). `githubOwner` and
+`githubRepoName` work with the project's `allow_github_repo_override` setting,
+and must match the scope project. With `contact_github: false`, the worker
+validates and logs the planned comment.

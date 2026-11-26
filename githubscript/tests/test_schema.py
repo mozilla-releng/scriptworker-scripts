@@ -96,3 +96,40 @@ def test_commit_required_fields(commit_schema, commit_example, field):
     del commit_example["payload"][field]
     with pytest.raises(TaskVerificationError, match=field):
         verify_json_schema(commit_example, commit_schema)
+
+
+@pytest.fixture
+def comment_schema():
+    return json.loads(Path(get_default_config()["schema_files"]["comment"]).read_text())
+
+
+@pytest.fixture
+def comment_example():
+    return json.loads((Path(__file__).parent.parent / "examples/comment_task.example.json").read_text())
+
+
+def test_comment_example(comment_schema, comment_example):
+    verify_json_schema(comment_example, comment_schema)
+
+
+@pytest.mark.parametrize("field", ["issueNumber", "body"])
+def test_comment_required_fields(comment_schema, comment_example, field):
+    del comment_example["payload"][field]
+    with pytest.raises(TaskVerificationError, match=field):
+        verify_json_schema(comment_example, comment_schema)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    (
+        ("issueNumber", 0),
+        ("issueNumber", "42"),
+        ("body", ""),
+        ("body", "x" * 65537),
+        ("githubOwner", "owner/repo"),
+    ),
+)
+def test_comment_invalid_payload(comment_schema, comment_example, field, value):
+    comment_example["payload"][field] = value
+    with pytest.raises(TaskVerificationError):
+        verify_json_schema(comment_example, comment_schema)

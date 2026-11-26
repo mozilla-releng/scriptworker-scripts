@@ -924,6 +924,15 @@ async def test_get_release_by_tag_error(aioresponses, github_client):
 
 
 @pytest.mark.asyncio
+async def test_create_issue_comment(aioresponses, github_client):
+    url = f"{REPO_API}/issues/42/comments"
+    aioresponses.post(url, status=201, payload={"id": 7})
+    assert await github_client.create_issue_comment(42, "Hello") == {"id": 7}
+    (request,) = _rest_requests(aioresponses, "POST", url)
+    assert json.loads(request.kwargs["data"]) == {"body": "Hello"}
+
+
+@pytest.mark.asyncio
 async def test_create_release(aioresponses, github_client):
     aioresponses.post(f"{REPO_API}/releases", status=201, payload={"id": 1})
     assert await github_client.create_release(tag_name="v1.0", name="Release 1.0", prerelease=False) == {"id": 1}

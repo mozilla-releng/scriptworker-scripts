@@ -350,6 +350,18 @@ class GithubClient:
                 return None
             return await response.json()
 
+    async def create_issue_comment(self, issue_number: int, body: str) -> Dict[str, Any]:
+        """Comment on an issue or pull request.
+
+        Args:
+            issue_number (int): The number of the issue or pull request.
+            body (str): The contents of the comment.
+
+        Returns:
+            Dict: The created comment.
+        """
+        return await self._rest("POST", f"repos/{self.owner}/{self.repo}/issues/{issue_number}/comments", data={"body": body})
+
     async def get_release_by_tag(self, tag: str) -> Optional[Dict[str, Any]]:
         """Get the release associated with a tag.
 

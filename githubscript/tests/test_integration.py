@@ -296,3 +296,26 @@ def test_main_commit(monkeypatch, project, scriptworker_config, caplog):
         {"rootUrl": "https://taskcluster.example.com", "credentials": {"clientId": "worker-client", "accessToken": "worker-access-token"}},
     )
     client.__aenter__.return_value.commit.assert_awaited_once_with("main", "Update\n\nBody", {"version.txt": b"some data"}, ["l10n/old.txt"])
+
+
+def test_main_comment(monkeypatch, project, scriptworker_config):
+    config = json.loads(scriptworker_config.read_text())
+    config["github_projects"][project]["allowed_actions"] = ["comment"]
+    scriptworker_config.write_text(json.dumps(config))
+    task_path = scriptworker_config.parent / "work/task.json"
+    task = json.loads(task_path.read_text())
+    task["scopes"][1] = task["scopes"][1].replace("action:release", "action:comment")
+    task["payload"] = {"issueNumber": 42, "body": "Release 5.2.0 has shipped."}
+    task_path.write_text(json.dumps(task))
+    client = AsyncMock()
+    constructor = MagicMock(return_value=client)
+    monkeypatch.setattr(githubscript.actions, "GithubClient", constructor)
+    main(config_path=scriptworker_config)
+    constructor.assert_called_once_with(
+        "mozilla-mobile",
+        "reference-browser",
+        "comment",
+        {"issues": "write"},
+        {"rootUrl": "https://taskcluster.example.com", "credentials": {"clientId": "worker-client", "accessToken": "worker-access-token"}},
+    )
+    client.__aenter__.return_value.create_issue_comment.assert_awaited_once_with(42, "Release 5.2.0 has shipped.")
