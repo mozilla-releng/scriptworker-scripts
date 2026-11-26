@@ -145,42 +145,6 @@ def _relpath_in_dir(path, top_dir):
     return relpath
 
 
-# _get_zipfile_files {{{1
-@time_async_function
-async def _get_zipfile_files(from_):
-    with zipfile.ZipFile(from_, mode="r") as z:
-        files = z.namelist()
-        # Validate here as well as in `_extract_zipfile`, so that callers which
-        # select over these names before extracting are working from names that
-        # are already known to be plain relative paths (bug 2065193).
-        _validate_archive_member_names(files)
-        return files
-
-
-# _extract_zipfile {{{1
-@time_async_function
-async def _extract_zipfile(context, from_, files=None, tmp_dir=None):
-    work_dir = context.config["work_dir"]
-    tmp_dir = tmp_dir or os.path.join(work_dir, "unzipped")
-    log.debug("Extracting {} from {} to {}...".format(files or "all files", from_, tmp_dir))
-    try:
-        extracted_files = []
-        rm(tmp_dir)
-        utils.mkdir(tmp_dir)
-        with zipfile.ZipFile(from_, mode="r") as z:
-            members = z.namelist() if files is None else list(files)
-            # Validate the whole member list before writing anything, so a bad
-            # archive is refused rather than half extracted.
-            _validate_archive_member_names(members)
-            for name in members:
-                # `extract()` returns the path it actually wrote to; record that
-                # instead of re-deriving it from the member name (bug 2065193).
-                extracted_files.append(z.extract(name, path=tmp_dir))
-        return extracted_files
-    except Exception as e:
-        raise SigningScriptError(e)
-
-
 # _create_zipfile {{{1
 @time_async_function
 async def _create_zipfile(context, to, files, tmp_dir=None, mode="w"):
@@ -204,20 +168,6 @@ def _get_tarfile_compression(compression):
     if compression not in ("bz2", "gz", "xz"):
         raise SigningScriptError("{} not a supported tarfile compression format!".format(compression))
     return compression
-
-
-# _get_tarfile_files {{{1
-@time_async_function
-async def _get_tarfile_files(from_, compression):
-    compression = _get_tarfile_compression(compression)
-    with tarfile.open(from_, mode="r:{}".format(compression)) as t:
-        files = t.getmembers()
-        # Validate every member, not just the regular files we return: a bad
-        # name anywhere in the archive means we refuse the archive, and callers
-        # select over these names before extracting (bug 2065193).
-        _validate_archive_member_names([f.name for f in files])
-        _validate_tar_members(files)
-        return [f.name for f in files if f.isfile()]
 
 
 # _extract_tarfile {{{1

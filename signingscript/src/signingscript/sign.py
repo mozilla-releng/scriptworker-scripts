@@ -5,7 +5,6 @@ import asyncio
 import base64
 import difflib
 import fnmatch
-import glob
 import hashlib
 import json
 import logging
@@ -23,7 +22,7 @@ import mohawk
 import winsign.sign
 from mardor.reader import MarReader
 from mardor.writer import add_signature_block
-from scriptworker.utils import get_single_item_from_sequence, raise_future_exceptions, retry_async, rm
+from scriptworker.utils import get_single_item_from_sequence, raise_future_exceptions, retry_async
 from winsign.crypto import load_pem_certs
 
 from signingscript import task, utils
@@ -595,17 +594,6 @@ def _parse_precomplete_remove(line):
     return path[1:-1]
 
 
-# _update_precomplete {{{1
-def _update_precomplete(context, tmp_dir):
-    """Add `remove` instructions to `precomplete` for the widevine sig files."""
-    precomplete = _ensure_one_precomplete(tmp_dir)
-    with open(precomplete, "rb") as fh:
-        contents = fh.read()
-    contents = _update_precomplete_contents(context, contents)
-    with open(precomplete, "wb") as fh:
-        fh.write(contents)
-
-
 # _update_precomplete_contents {{{1
 def _read_text_lines(contents):
     """Return the lines of `contents`, decoded like a file opened in text mode."""
@@ -663,40 +651,6 @@ def _update_precomplete_contents(context, contents):
             fh.write(line)
     utils.copy_to_dir(diff_path, context.config["artifact_dir"], target="public/logs/precomplete.diff")
     return contents
-
-
-# _ensure_one_precomplete {{{1
-def _ensure_one_precomplete(tmp_dir):
-    """Ensure we only have one `precomplete` file in `tmp_dir`."""
-    return get_single_item_from_sequence(
-        glob.glob(os.path.join(tmp_dir, "**", "precomplete"), recursive=True),
-        condition=lambda _: True,
-        ErrorClass=SigningScriptError,
-        no_item_error_message='No `precomplete` file found in "{}"'.format(tmp_dir),
-        too_many_item_error_message='More than one `precomplete` file in "{}"'.format(tmp_dir),
-    )
-
-
-# remove_extra_files {{{1
-def remove_extra_files(top_dir, file_list):
-    """Find any extra files in `top_dir`, given an expected `file_list`.
-
-    Args:
-        top_dir (str): the dir to walk
-        file_list (list): the list of expected files
-
-    Returns:
-        list: the list of extra files
-
-    """
-    all_files = [os.path.realpath(f) for f in glob.glob(os.path.join(top_dir, "**", "*"), recursive=True)]
-    good_files = [os.path.realpath(f) for f in file_list]
-    extra_files = list(set(all_files) - set(good_files))
-    for f in extra_files:
-        if os.path.isfile(f):
-            log.warning("Extra file to clean up: {}".format(f))
-            rm(f)
-    return extra_files
 
 
 # _get_precomplete_member {{{1
