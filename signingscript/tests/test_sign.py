@@ -693,6 +693,93 @@ async def test_bad_extract_zipfile(context, mocker):
 
 
 # archive member name validation {{{1
+def _tarinfo(name, kind="file", linkname=""):
+    info = tarfile.TarInfo(name)
+    info.type = {
+        "file": tarfile.REGTYPE,
+        "dir": tarfile.DIRTYPE,
+        "symlink": tarfile.SYMTYPE,
+        "hardlink": tarfile.LNKTYPE,
+        "fifo": tarfile.FIFOTYPE,
+        "chr": tarfile.CHRTYPE,
+    }[kind]
+    info.linkname = linkname
+    return info
+
+
+# A typical mac bundle layout, with internal symlinks
+_BUNDLE = [
+    ("./", "dir"),
+    ("./Foo.app/Contents/MacOS/foo", "file"),
+    ("./Foo.app/Contents/Frameworks/Bar.framework/Versions/A/Bar", "file"),
+    ("./Foo.app/Contents/Frameworks/Bar.framework/Versions/Current", "symlink", "A"),
+    ("./Foo.app/Contents/Frameworks/Bar.framework/Bar", "symlink", "Versions/Current/Bar"),
+    ("./Foo.app/Contents/Resources/link", "symlink", "../MacOS/foo"),
+]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    (
+        [],
+        [("dangling", "symlink", "does/not/exist")],
+        [("a/up", "symlink", "../Foo.app")],
+        # a plain chain of links is fine
+        [("l0", "symlink", "Foo.app")] + [("l{}".format(i), "symlink", "l{}".format(i - 1)) for i in range(1, 20)],
+    ),
+)
+def test_validate_tar_members(extra):
+    sign._validate_tar_members([_tarinfo(*m) for m in _BUNDLE + extra])
+
+
+@pytest.mark.parametrize(
+    "extra",
+    (
+        [("hard", "hardlink", "Foo.app/Contents/MacOS/foo")],
+        [("pipe", "fifo")],
+        [("dev", "chr")],
+        [("./Foo.app/Contents/MacOS/foo", "file")],
+        [("Foo.app/Contents/MacOS/foo", "file")],
+        [("evil", "symlink", "/etc")],
+        [("evil", "symlink", "..")],
+        [("a/evil", "symlink", "../../etc")],
+        [("evil", "symlink", "")],
+        [("evil", "symlink", ".")],
+        [("a/evil", "symlink", "..")],
+        [("lnk", "symlink", "Foo.app"), ("lnk/x", "file")],
+        [("lnk/x", "file"), ("lnk", "symlink", "Foo.app")],
+        # each target looks contained by itself, but following d/y escapes
+        [("d/y", "symlink", "../a"), ("x", "symlink", "d/y/../../q")],
+        [("loop1", "symlink", "loop2"), ("loop2", "symlink", "loop1")],
+        [(".", "symlink", "Foo.app")],
+        # every link resolves to Foo.app, but resolving lN follows 2^N links
+        [("l0", "symlink", "Foo.app")] + [("l{}".format(i), "symlink", "l{0}/../l{0}".format(i - 1)) for i in range(1, 100)],
+    ),
+)
+def test_validate_tar_members_refuses(extra):
+    with pytest.raises(SigningScriptError):
+        sign._validate_tar_members([_tarinfo(*m) for m in _BUNDLE + extra])
+
+
+@pytest.mark.asyncio
+async def test_extract_tarfile_refuses_hardlink(context, tmp_path):
+    host_file = tmp_path / "host"
+    host_file.write_bytes(b"host file")
+    from_ = os.path.join(context.config["work_dir"], "evil.tar.gz")
+    with tarfile.open(from_, mode="w:gz") as t:
+        info = tarfile.TarInfo("ok")
+        info.size = 2
+        t.addfile(info, BytesIO(b"ok"))
+        t.addfile(_tarinfo("link", "hardlink", str(host_file)))
+    tmp_dir = os.path.join(context.config["work_dir"], "untarred")
+    with pytest.raises(SigningScriptError):
+        await sign._get_tarfile_files(from_, "gz")
+    with pytest.raises(SigningScriptError):
+        await sign._extract_tarfile(context, from_, "gz", tmp_dir=tmp_dir)
+    assert os.listdir(tmp_dir) == []
+    assert host_file.read_bytes() == b"host file"
+
+
 def make_zipfile(path, names, contents=b"hello"):
     """Write a zipfile at `path` containing a member for each name in `names`."""
     with zipfile.ZipFile(path, mode="w") as z:
