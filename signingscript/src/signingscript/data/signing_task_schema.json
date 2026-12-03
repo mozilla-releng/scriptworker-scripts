@@ -49,6 +49,14 @@
                   },
                   "authenticode_comment": {
                     "type": "string"
+                  },
+                  "widevine_extra_blessed": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
                 "required": ["taskId", "taskType", "paths", "formats"]

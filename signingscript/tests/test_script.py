@@ -17,18 +17,23 @@ EXAMPLE_CONFIG = os.path.join(BASE_DIR, "config_example.json")
 
 
 # async_main {{{1
-async def async_main_helper(tmpdir, mocker, formats, extra_config={}, server_type="signing_server", use_comment=None):
+async def async_main_helper(tmpdir, mocker, formats, extra_config={}, server_type="signing_server", use_comment=None, widevine_extra_blessed=None):
+    expected_widevine_extra_blessed = widevine_extra_blessed
+
     def fake_filelist_dict(*args, **kwargs):
         ret = {"path1": {"full_path": "full_path1", "formats": formats}}
         if use_comment:
-            ret = {"path1": {"full_path": "full_path1", "formats": formats, "comment": "Some authenticode comment"}}
+            ret["path1"]["comment"] = "Some authenticode comment"
+        if widevine_extra_blessed:
+            ret["path1"]["widevine_extra_blessed"] = widevine_extra_blessed
         return ret
 
-    async def fake_sign(_, val, *args, authenticode_comment=None):
+    async def fake_sign(_, val, *args, authenticode_comment=None, widevine_extra_blessed=None):
         if not use_comment:
             assert authenticode_comment is None
         else:
             assert authenticode_comment == "Some authenticode comment"
+        assert widevine_extra_blessed == expected_widevine_extra_blessed
         return [val]
 
     async def fake_notarize_stacked(_, filelist_dict, *args, **kwargs):
@@ -234,11 +239,12 @@ async def test_async_main_widevine_no_cert_defined(tmpdir, mocker):
 
 
 @pytest.mark.asyncio
-async def test_async_main_widevine(tmp_path, mocker):
+@pytest.mark.parametrize("widevine_extra_blessed", (None, ["firefox.exe"]))
+async def test_async_main_widevine(tmp_path, mocker, widevine_extra_blessed):
     mocker.patch.object(script, "copy_to_dir")
     tmp_cert = tmp_path / "widevine.crt"
     formats = ["autograph_widevine"]
-    await async_main_helper(tmp_path, mocker, formats, {"widevine_cert": tmp_cert})
+    await async_main_helper(tmp_path, mocker, formats, {"widevine_cert": tmp_cert}, widevine_extra_blessed=widevine_extra_blessed)
 
 
 def test_setup_apple_notarization_credentials_fail_scope(context, mocker):
