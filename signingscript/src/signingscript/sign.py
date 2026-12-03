@@ -78,6 +78,7 @@ _WIDEVINE_NONBLESSED_FILENAMES = (
     "libclearkey.dylib",
     "libclearkey.so",
 )
+_WIDEVINE_OPTIONALLY_BLESSED_FILENAMES = ("firefox.exe",)
 
 # These are the keys used to verify if a keyid isn't specified
 _DEFAULT_MAR_VERIFY_KEYS = {
@@ -241,13 +242,15 @@ async def sign_xpi(context, orig_path, fmt, **kwargs):
 
 # sign_widevine {{{1
 @time_async_function
-async def sign_widevine(context, orig_path, fmt, **kwargs):
+async def sign_widevine(context, orig_path, fmt, *, widevine_extra_blessed=None, **kwargs):
     """Call the appropriate helper function to do widevine signing.
 
     Args:
         context (Context): the signing context
         orig_path (str): the source file to sign
         fmt (str): the format to sign with
+        widevine_extra_blessed (list, optional): filenames from
+            `_WIDEVINE_OPTIONALLY_BLESSED_FILENAMES` to sign as blessed
 
     Raises:
         SigningScriptError: on unknown suffix.
@@ -264,13 +267,13 @@ async def sign_widevine(context, orig_path, fmt, **kwargs):
     }
     for ext, signing_func in ext_to_fn.items():
         if orig_path.endswith(ext):
-            return await signing_func(context, orig_path, fmt)
+            return await signing_func(context, orig_path, fmt, extra_blessed=widevine_extra_blessed)
     raise SigningScriptError("Unknown widevine file format for {}".format(orig_path))
 
 
 # sign_widevine_zip {{{1
 @time_async_function
-async def sign_widevine_zip(context, orig_path, fmt):
+async def sign_widevine_zip(context, orig_path, fmt, extra_blessed=None):
     """Sign the internals of a zipfile with the widevine key.
 
     Extract the files to sign (see `_WIDEVINE_BLESSED_FILENAMES` and
@@ -282,6 +285,7 @@ async def sign_widevine_zip(context, orig_path, fmt):
         context (Context): the signing context
         orig_path (str): the source file to sign
         fmt (str): the format to sign with
+        extra_blessed (list, optional): additional filenames to sign as blessed
 
     Returns:
         str: the path to the signed archive
@@ -293,13 +297,13 @@ async def sign_widevine_zip(context, orig_path, fmt):
     tmp_dir = tempfile.mkdtemp(prefix="wvzip", dir=context.config["work_dir"])
     # Get file list
     all_files = await _get_zipfile_files(orig_path)
-    files_to_sign = _get_widevine_signing_files(all_files)
+    files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
     log.debug("Widevine files to sign: %s", files_to_sign)
     if files_to_sign:
         # Extract all files so we can create `precomplete` with the full
         # file list
         all_files = await _extract_zipfile(context, orig_path, tmp_dir=tmp_dir)
-        files_to_sign = _get_widevine_signing_files(all_files)
+        files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
         tasks = []
         # Sign the appropriate inner files
         for from_, blessed in files_to_sign.items():
@@ -317,7 +321,7 @@ async def sign_widevine_zip(context, orig_path, fmt):
 
 # sign_widevine_tar {{{1
 @time_async_function
-async def sign_widevine_tar(context, orig_path, fmt):
+async def sign_widevine_tar(context, orig_path, fmt, extra_blessed=None):
     """Sign the internals of a tarfile with the widevine key.
 
     Extract the entire tarball, but only sign a handful of files (see
@@ -332,6 +336,7 @@ async def sign_widevine_tar(context, orig_path, fmt):
         context (Context): the signing context
         orig_path (str): the source file to sign
         fmt (str): the format to sign with
+        extra_blessed (list, optional): additional filenames to sign as blessed
 
     Returns:
         str: the path to the signed archive
@@ -344,13 +349,13 @@ async def sign_widevine_tar(context, orig_path, fmt):
     tmp_dir = tempfile.mkdtemp(prefix="wvtar", dir=context.config["work_dir"])
     # Get file list
     all_files = await _get_tarfile_files(orig_path, compression)
-    files_to_sign = _get_widevine_signing_files(all_files)
+    files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
     log.debug("Widevine files to sign: %s", files_to_sign)
     if files_to_sign:
         # Extract all files so we can create `precomplete` with the full
         # file list
         all_files = await _extract_tarfile(context, orig_path, compression, tmp_dir=tmp_dir)
-        files_to_sign = _get_widevine_signing_files(all_files)
+        files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
         tasks = []
         # Sign the appropriate inner files
         for from_, blessed in files_to_sign.items():
@@ -534,8 +539,23 @@ def _get_mac_sigpath(from_):
 
 
 # _get_widevine_signing_files {{{1
-def _get_widevine_signing_files(file_list):
-    """Return a dict of path:is_blessed for each path to be signed."""
+def _get_widevine_signing_files(file_list, extra_blessed=None):
+    """Return a dict of path:is_blessed for each path to be signed.
+
+    Args:
+        file_list (list): the paths to consider
+        extra_blessed (list, optional): additional filenames to sign as blessed
+
+    Raises:
+        SigningScriptError: if any of `extra_blessed` is not in `file_list`
+
+    Returns:
+        dict: path to whether it should be signed as blessed
+
+    """
+    extra_blessed = set(extra_blessed or ())
+    if missing := extra_blessed - {os.path.basename(f) for f in file_list}:
+        raise SigningScriptError(f"widevine_extra_blessed files not found in archive: {sorted(missing)}")
     files = {}
     for filename in file_list:
         base_filename = os.path.basename(filename)
@@ -543,7 +563,7 @@ def _get_widevine_signing_files(file_list):
             continue
 
         blessed = False
-        if base_filename in _WIDEVINE_BLESSED_FILENAMES:
+        if base_filename in _WIDEVINE_BLESSED_FILENAMES or base_filename in extra_blessed:
             log.debug("_get_widevine_signing_file: Signing {} as blessed".format(filename))
             blessed = True
         else:
