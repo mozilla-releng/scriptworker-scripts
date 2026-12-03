@@ -151,6 +151,32 @@ def copy_provisioning_profile(pprofile, app_path, config):
     return destination
 
 
+def get_profile_bundle(profile_path):
+    """Return the bundle an embedded provisioning profile belongs to.
+
+    macOS only reads a bundle's profile from ``<bundle>/Contents/embedded.provisionprofile``,
+    so a profile copied into a nested bundle (e.g. the VPN's network extension) must be
+    checked against that bundle's signature and entitlements.
+
+    Args:
+        profile_path (Path): the provisioning profile embedded in the app.
+
+    Returns:
+        Path: the bundle containing the profile.
+
+    Raises:
+        IScriptError: if the profile isn't at ``<bundle>/Contents/embedded.provisionprofile``,
+            where macOS would ignore it.
+    """
+    profile_path = Path(profile_path)
+    if profile_path.name != "embedded.provisionprofile" or profile_path.parent.name != "Contents":
+        raise IScriptError(
+            f"Provisioning profile {profile_path} is not at <bundle>/Contents/embedded.provisionprofile, "
+            "so macOS would ignore it; check target_path in provisioning-profile-config"
+        )
+    return profile_path.parent.parent
+
+
 def _profile_grants(granted, wanted):
     """Whether a provisioning profile entitlement value covers the value the app is signed with."""
     if granted == "*" or granted == wanted:
@@ -223,7 +249,7 @@ async def verify_provisioning_profile(profile_path, app_path):
 
     Args:
         profile_path (Path): the provisioning profile embedded in the app.
-        app_path (str): the signed .app.
+        app_path (str): the signed bundle the profile is embedded in (see ``get_profile_bundle``).
 
     Raises:
         IScriptError: if the profile doesn't match the signed app, or on failure to inspect either.
@@ -356,6 +382,8 @@ async def sign_hardened_behavior(config, task, create_pkg=False, **kwargs):
     for app in non_langpack_apps:
         # Handle provisioning profile if provided
         embedded_profiles = [copy_provisioning_profile(pprofile, app.app_path, config) for pprofile in pprofile_configs]
+        # Find each profile's bundle before signing, so a misplaced profile fails the task early
+        profile_bundles = [(profile_path, get_profile_bundle(profile_path)) for profile_path in embedded_profiles]
         # Upstream config files need to be fetched for each app
         #  as we could have multiple upstream signable builds from different tasks
         upstream_config_files = get_upstream_signing_resources(hardened_sign_config, app.upstream_task_id, config["work_dir"])
@@ -379,8 +407,8 @@ async def sign_hardened_behavior(config, task, create_pkg=False, **kwargs):
                 attempts=5,
                 retry_exceptions=IScriptError,
             )
-        for profile_path in embedded_profiles:
-            await verify_provisioning_profile(profile_path, app.app_path)
+        for profile_path, bundle_path in profile_bundles:
+            await verify_provisioning_profile(profile_path, bundle_path)
 
     await tar_apps(config, non_langpack_apps)
     log.info("Done signing apps.")
