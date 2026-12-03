@@ -48,7 +48,7 @@ The important entries to edit are the:
  * `payload.artifactMap`: tell where the artifacts should be uploaded to
  * `dependencies`: need to match the `taskId` in `payload.upstreamArtifacts`.
  * `payload.gitTag`, `payload.gitRevision`, `payload.isPrerelease`, `payload.releaseName`, `payload.releaseBody` are the release data given to Github.
- * `scopes`: `project:releng:github:*`, tells which Github project should be updated and what action it will do
+ * `scopes`: `<prefix>project:<owner>/<repo>` names the Github repository to update and `<prefix>action:<action>` the action to perform.
 
 ### run
 

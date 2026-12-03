@@ -3,6 +3,7 @@ from contextlib import nullcontext as does_not_raise
 from unittest.mock import MagicMock
 
 import pytest
+from scriptworker_client.exceptions import TaskError, TaskVerificationError
 
 import githubscript.script as script
 
@@ -55,6 +56,24 @@ async def test_async_main_partialmatch(monkeypatch, action, expectation):
     monkeypatch.setattr(script, "release", _dummy_release)
     with expectation:
         await script.async_main(config, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "github_projects, expectation",
+    (
+        ({}, pytest.raises(TaskVerificationError, match='project "myproject" does not match any config')),
+        ({"otherproject": {}}, pytest.raises(TaskVerificationError, match='project "myproject" does not match any config')),
+        ({"other*": {}}, pytest.raises(TaskVerificationError, match='project "myproject" does not match any config')),
+        ({"my*": {}, "myproj*": {}}, pytest.raises(TaskError, match='project "myproject" matches multiple configs')),
+    ),
+)
+async def test_async_main_project_config_errors(monkeypatch, github_projects, expectation):
+    config = {"github_projects": github_projects}
+    monkeypatch.setattr(script, "extract_common_scope_prefix", lambda *args: "some:prefix:")
+    monkeypatch.setattr(script, "get_github_project", lambda *args: "myproject")
+    with expectation:
+        await script.async_main(config, {"payload": {}})
 
 
 @pytest.mark.parametrize(

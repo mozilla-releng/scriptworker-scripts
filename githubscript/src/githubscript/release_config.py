@@ -8,24 +8,38 @@ from scriptworker_client.utils import get_artifact_path, get_single_item_from_se
 log = logging.getLogger(__name__)
 
 
-def get_release_config(product_config, task_payload, config):
-    # support repo override for xpi-manifest, but support original workflow for fenix
-    if product_config.get("allow_github_repo_override", False):
-        if not task_payload.get("githubOwner", ""):
-            raise TaskVerificationError("missing githubOwner from task")
-        if not task_payload.get("githubRepoName", ""):
-            raise TaskVerificationError("missing githubRepoName from task")
+def get_repo(product_config, task_payload, project):
+    """Return the owner and name of the repository ``project`` refers to.
 
-        owner = task_payload["githubOwner"]
-        repo_name = task_payload["githubRepoName"]
-    else:
+    ``project`` comes from the task's project scope and should be of the form
+    ``<owner>/<repo>``. The payload's ``githubOwner`` and ``githubRepoName``
+    are deprecated and ignored.
+
+    For backwards compatibility, a ``project`` without a ``/`` is looked up
+    in ``product_config``'s ``github_owner`` and ``github_repo_name``. This is
+    deprecated.
+    """
+    if "/" not in project:
+        log.warning(f'Project "{project}" is deprecated; use a project scope of the form "<owner>/<repo>" instead.')
         if not product_config.get("github_owner", ""):
             raise TaskVerificationError("missing github_owner from config")
         if not product_config.get("github_repo_name", ""):
             raise TaskVerificationError("missing github_repo_name from config")
-
         owner = product_config["github_owner"]
         repo_name = product_config["github_repo_name"]
+    else:
+        owner, _, repo_name = project.partition("/")
+        if not owner or not repo_name or "/" in repo_name:
+            raise TaskVerificationError(f'Project "{project}" is not of the form "<owner>/<repo>"')
+
+    if "githubOwner" in task_payload or "githubRepoName" in task_payload:
+        log.warning(f"Ignoring deprecated githubOwner/githubRepoName in payload. Using {owner}/{repo_name} from the project scope instead")
+
+    return owner, repo_name
+
+
+def get_release_config(product_config, task_payload, config, project):
+    owner, repo_name = get_repo(product_config, task_payload, project)
 
     return {
         "artifacts": _get_artifacts(task_payload, config),

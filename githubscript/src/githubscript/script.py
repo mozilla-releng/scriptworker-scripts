@@ -5,7 +5,7 @@ import logging
 import os
 
 from scriptworker_client.client import sync_main
-from scriptworker_client.exceptions import TaskError
+from scriptworker_client.exceptions import TaskError, TaskVerificationError
 
 from githubscript.github import release
 from githubscript.release_config import get_release_config
@@ -22,17 +22,20 @@ async def async_main(config, task):
     if project in projects:
         project_config = config["github_projects"][project]
     else:
-        project_config = {}
+        project_config = None
         for p in projects:
             if not p.endswith("*"):
                 continue
             cleaned = p.rstrip("*")
             if project.startswith(cleaned):
-                if project_config != {}:
-                    raise TaskError(f'project "{project}" matches multiple configs in "{projects}"')
+                if project_config is not None:
+                    raise TaskError(f'project "{project}" matches multiple configs in "{list(projects)}"')
                 project_config = config["github_projects"][p]
 
-    release_config = get_release_config(project_config, task["payload"], config)
+        if project_config is None:
+            raise TaskVerificationError(f'project "{project}" does not match any config in "{list(projects)}"')
+
+    release_config = get_release_config(project_config, task["payload"], config, project)
 
     contact_github = bool(release_config.get("contact_github"))
     _warn_contact_github(contact_github)
