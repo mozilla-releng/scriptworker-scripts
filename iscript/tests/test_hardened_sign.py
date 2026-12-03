@@ -126,6 +126,35 @@ def test_copy_provisioning_profile_fail(tmpdir):
         hs.copy_provisioning_profile(pprofile, tmpdir, config)
 
 
+@pytest.mark.parametrize(
+    "profile_path, expected",
+    (
+        ("/w/0/Foo.app/Contents/embedded.provisionprofile", "/w/0/Foo.app"),
+        (
+            "/w/0/Foo.app/Contents/Library/SystemExtensions/foo.network-extension.systemextension/Contents/embedded.provisionprofile",
+            "/w/0/Foo.app/Contents/Library/SystemExtensions/foo.network-extension.systemextension",
+        ),
+        ("/w/0/Foo.app/Contents/Library/LoginItems/Login.app/Contents/embedded.provisionprofile", "/w/0/Foo.app/Contents/Library/LoginItems/Login.app"),
+    ),
+)
+def test_get_profile_bundle(profile_path, expected):
+    assert hs.get_profile_bundle(Path(profile_path)) == Path(expected)
+
+
+@pytest.mark.parametrize(
+    "profile_path",
+    (
+        # Places macOS never reads a profile from
+        "/w/0/Foo.app/embedded.provisionprofile",
+        "/w/0/Foo.app/Contents/Resources/embedded.provisionprofile",
+        "/w/0/Foo.app/Contents/foo.provisionprofile",
+    ),
+)
+def test_get_profile_bundle_misplaced(profile_path):
+    with pytest.raises(IScriptError, match="is not at <bundle>/Contents/embedded.provisionprofile"):
+        hs.get_profile_bundle(Path(profile_path))
+
+
 def test_build_sign_command(tmpdir):
     file_map = {hs_config[0]["entitlements"]: "entitlements-filename.xml", hs_config[0]["libconstraints"]: "libconstraints-filename.xml"}
     hs.build_sign_command(tmpdir, "12345identity", "keychainpath", hs_config[0], file_map)
@@ -257,7 +286,7 @@ async def test_sign_hardened_behavior(mocker, tmpdir, create_pkg, provision_prof
     else:
         assert len(verify_calls) == len(apps) == 1
         for (profile_path, app_path), app in zip(verify_calls, apps):
-            assert app_path == app.app_path
+            assert Path(app_path) == Path(app.app_path)
             assert Path(profile_path).is_file()
             assert Path(profile_path).is_relative_to(app.app_path)
 
@@ -304,6 +333,30 @@ GOOD_ENTITLEMENTS = {
             {APP_ID: "TEAM.x", "com.apple.developer.associated-domains": ["a", "b"], PKC: None},
             "associated-domains",
         ),
+        (
+            {"Entitlements": {APP_ID: "TEAM.*", "com.apple.developer.ubiquity-container-identifiers": ["TEAM.*"]}},
+            {APP_ID: "TEAM.x", "com.apple.developer.ubiquity-container-identifiers": ["TEAM.x", "TEAM.y"], PKC: None},
+            None,
+        ),
+        (
+            {"Entitlements": {APP_ID: "TEAM.*", "com.apple.developer.ubiquity-container-identifiers": ["TEAM.*"]}},
+            {APP_ID: "TEAM.x", "com.apple.developer.ubiquity-container-identifiers": ["TEAM.x", "OTHER.y"], PKC: None},
+            "ubiquity-container-identifiers",
+        ),
+        # keychain-access-groups is restricted even though it isn't under com.apple.developer.
+        (
+            {"Entitlements": {APP_ID: "TEAM.*", "keychain-access-groups": ["TEAM.*"]}},
+            {APP_ID: "TEAM.x", "keychain-access-groups": ["TEAM.x"], PKC: None},
+            None,
+        ),
+        ({}, {"keychain-access-groups": ["TEAM.x"]}, "keychain-access-groups"),
+        (
+            {"Entitlements": {APP_ID: "TEAM.*", "keychain-access-groups": ["TEAM.*"]}},
+            {APP_ID: "TEAM.x", "keychain-access-groups": ["OTHER.x"], PKC: None},
+            "keychain-access-groups",
+        ),
+        # com.apple.security.* entitlements don't need the profile
+        ({}, {"com.apple.security.application-groups": ["TEAM.group"], "com.apple.security.get-task-allow": True}, None),
     ),
 )
 def test_check_profile_matches_app(profile_changes, entitlements_changes, expected):
@@ -416,7 +469,126 @@ async def test_sign_hardened_behavior_profile_in_every_app(mocker, tmp_path):
     apps = await hs.sign_hardened_behavior(config, task)
 
     assert len(apps) == len(locales)
-    assert sorted(app.app_path for app in apps) == sorted(app_path for _, app_path in verified)
+    assert sorted(Path(app.app_path) for app in apps) == sorted(Path(app_path) for _, app_path in verified)
     for app in apps:
         assert (Path(app.app_path) / "Contents" / "embedded.provisionprofile").read_bytes() == b"worker profile"
     assert all(content == b"worker profile" for content, _ in verified)
+
+
+NETWORK_EXTENSION = "Contents/Library/SystemExtensions/org.example.network-extension.systemextension"
+
+
+@pytest.mark.asyncio
+async def test_sign_hardened_behavior_nested_profile(mocker, tmp_path):
+    """A profile copied into a nested bundle (like the VPN's network extension) is verified against that nested bundle."""
+    work_dir = tmp_path / "work"
+    artifact_dir = tmp_path / "artifact"
+    makedirs(work_dir)
+    makedirs(artifact_dir)
+    sign_config = {
+        "designated_requirements": "",
+        "signing_keychain": "keychain_path",
+        "sign_with_entitlements": False,
+        "identity": "id",
+        "keychain_password": "keychain_password",
+        "pkg_cert_id": "cert_id",
+    }
+    config = {"artifact_dir": str(artifact_dir), "work_dir": str(work_dir), "mac_config": {"dep": sign_config}}
+    pprofiles = [
+        {"profile_name": "app.provisionprofile", "target_path": "/Contents/embedded.provisionprofile"},
+        {"profile_name": "extension.provisionprofile", "target_path": f"/{NETWORK_EXTENSION}/Contents/embedded.provisionprofile"},
+    ]
+    task = {
+        "scopes": ["project:releng:signing:cert:dep-signing"],
+        "payload": {
+            "upstreamArtifacts": [{"taskId": "task1", "paths": ["public/build/example.tar.gz"], "formats": ["macapp"]}],
+            "behavior": "mac_sign_hardened",
+            "hardened-sign-config": [dict(_base_hs)],
+            "provisioning-profile-config": pprofiles,
+        },
+    }
+    symlink_upstream(config, task)
+    profile_dir = tmp_path / "provisionprofiles"
+    makedirs(profile_dir)
+    for pprofile in pprofiles:
+        (profile_dir / pprofile["profile_name"]).write_bytes(pprofile["profile_name"].encode())
+
+    orig_extract_all_apps = hs.extract_all_apps
+
+    async def extract_with_network_extension(config, apps):
+        await orig_extract_all_apps(config, apps)
+        for app in apps:
+            makedirs(Path(app.parent_dir) / "example.app" / NETWORK_EXTENSION / "Contents")
+
+    async def mock_download_signing_resources(*_):
+        return {}
+
+    verified = []
+
+    async def mock_verify_provisioning_profile(profile_path, bundle_path):
+        verified.append((Path(profile_path).read_bytes(), Path(bundle_path)))
+
+    mocker.patch.object(hs, "extract_all_apps", new=extract_with_network_extension)
+    mocker.patch.object(hs, "download_signing_resources", new=mock_download_signing_resources)
+    mocker.patch.object(hs, "get_upstream_signing_resources", return_value={})
+    mocker.patch.object(hs, "unlock_keychain", new=noop_async)
+    mocker.patch.object(hs, "update_keychain_search_path", new=noop_async)
+    mocker.patch.object(hs, "get_sign_config", return_value=sign_config)
+    mocker.patch.object(hs, "run_command", new=noop_async)
+    mocker.patch.object(hs, "verify_provisioning_profile", new=mock_verify_provisioning_profile)
+
+    [app] = await hs.sign_hardened_behavior(config, task)
+
+    assert verified == [
+        (b"app.provisionprofile", Path(app.app_path)),
+        (b"extension.provisionprofile", Path(app.app_path) / NETWORK_EXTENSION),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sign_hardened_behavior_misplaced_profile(mocker, tmp_path):
+    """A target_path that puts the profile where macOS won't read it fails the task before anything is signed."""
+    work_dir = tmp_path / "work"
+    artifact_dir = tmp_path / "artifact"
+    makedirs(work_dir)
+    makedirs(artifact_dir)
+    sign_config = {
+        "designated_requirements": "",
+        "signing_keychain": "keychain_path",
+        "sign_with_entitlements": False,
+        "identity": "id",
+        "keychain_password": "keychain_password",
+        "pkg_cert_id": "cert_id",
+    }
+    config = {"artifact_dir": str(artifact_dir), "work_dir": str(work_dir), "mac_config": {"dep": sign_config}}
+    pprofile = {"profile_name": "app.provisionprofile", "target_path": "/"}
+    task = {
+        "scopes": ["project:releng:signing:cert:dep-signing"],
+        "payload": {
+            "upstreamArtifacts": [{"taskId": "task1", "paths": ["public/build/example.tar.gz"], "formats": ["macapp"]}],
+            "behavior": "mac_sign_hardened",
+            "hardened-sign-config": [dict(_base_hs)],
+            "provisioning-profile-config": [pprofile],
+        },
+    }
+    symlink_upstream(config, task)
+    profile_dir = tmp_path / "provisionprofiles"
+    makedirs(profile_dir)
+    (profile_dir / pprofile["profile_name"]).write_bytes(b"worker profile")
+
+    async def mock_download_signing_resources(*_):
+        return {}
+
+    async def mock_run_command(cmd, **kwargs):
+        assert cmd[0] != "codesign", "codesign ran before the misplaced profile was rejected"
+
+    mocker.patch.object(hs, "download_signing_resources", new=mock_download_signing_resources)
+    mocker.patch.object(hs, "get_upstream_signing_resources", return_value={})
+    mocker.patch.object(hs, "unlock_keychain", new=noop_async)
+    mocker.patch.object(hs, "update_keychain_search_path", new=noop_async)
+    mocker.patch.object(hs, "get_sign_config", return_value=sign_config)
+    mocker.patch.object(hs, "run_command", new=mock_run_command)
+    mocker.patch.object(hs, "verify_provisioning_profile", new=fail_async)
+
+    with pytest.raises(IScriptError, match="is not at <bundle>/Contents/embedded.provisionprofile"):
+        await hs.sign_hardened_behavior(config, task)
