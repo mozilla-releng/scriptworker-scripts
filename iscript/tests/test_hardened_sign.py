@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 # coding=utf-8
 
+import datetime
 import itertools
 import os
+import plistlib
 from pathlib import Path
 from shutil import copy2
 
@@ -219,6 +221,12 @@ async def test_sign_hardened_behavior(mocker, tmpdir, create_pkg, provision_prof
     mocker.patch.object(hs, "update_keychain_search_path", new=noop_async)
     mocker.patch.object(hs, "get_sign_config", return_value=config["mac_config"]["dep"])
     mocker.patch.object(hs, "run_command", new=mock_run_command)
+    verify_calls = []
+
+    async def mock_verify_provisioning_profile(profile_path, app_path):
+        verify_calls.append((profile_path, app_path))
+
+    mocker.patch.object(hs, "verify_provisioning_profile", new=mock_verify_provisioning_profile)
 
     async def mock_create_pkg_files(config, sign_config, apps, requirements_plist_path):
         data_dir = os.path.join(os.path.dirname(__file__), "data")
@@ -241,9 +249,174 @@ async def test_sign_hardened_behavior(mocker, tmpdir, create_pkg, provision_prof
         mocker.patch.object(hs, "create_pkg_files", new=fail_async)
         mocker.patch.object(hs, "copy_pkgs_to_artifact_dir", new=fail_async)
 
-    await hs.sign_hardened_behavior(config, task, create_pkg=create_pkg)
+    apps = await hs.sign_hardened_behavior(config, task, create_pkg=create_pkg)
+
+    # The profile is verified once per app, after being copied into that app
+    if provision_profile is None:
+        assert verify_calls == []
+    else:
+        assert len(verify_calls) == len(apps) == 1
+        for (profile_path, app_path), app in zip(verify_calls, apps):
+            assert app_path == app.app_path
+            assert Path(profile_path).is_file()
+            assert Path(profile_path).is_relative_to(app.app_path)
 
     # The output artifacts should be created
     assert os.path.isfile(os.path.join(artifact_dir, "public", "build", "example.tar.gz"))
     if create_pkg:
         assert os.path.isfile(os.path.join(artifact_dir, "public", "build", "example.pkg"))
+
+
+APP_ID = "com.apple.application-identifier"
+PKC = "com.apple.developer.web-browser.public-key-credential"
+FUTURE = datetime.datetime(2999, 1, 1)
+PAST = datetime.datetime(2000, 1, 1)
+GOOD_PROFILE = {
+    "DeveloperCertificates": [b"old", b"signer"],
+    "ExpirationDate": FUTURE,
+    "Entitlements": {APP_ID: "TEAM.org.mozilla.nightly", "com.apple.developer.web-browser.public-key-credential": True},
+}
+GOOD_ENTITLEMENTS = {
+    APP_ID: "TEAM.org.mozilla.nightly",
+    "com.apple.developer.web-browser.public-key-credential": True,
+    "com.apple.security.cs.allow-jit": False,
+}
+
+
+@pytest.mark.parametrize(
+    "profile_changes, entitlements_changes, expected",
+    (
+        ({}, {}, None),
+        ({"DeveloperCertificates": [b"old"]}, {}, "DeveloperCertificates"),
+        ({"ExpirationDate": PAST}, {}, "expired"),
+        ({"ExpirationDate": None}, {}, "no ExpirationDate"),
+        ({}, {APP_ID: "TEAM.other"}, APP_ID),
+        ({"Entitlements": {APP_ID: "TEAM.*"}}, {PKC: None}, None),
+        ({"Entitlements": {APP_ID: "TEAM.org.mozilla.nightly"}}, {}, "public-key-credential"),
+        ({}, {"com.apple.developer.associated-domains": ["a"]}, "associated-domains"),
+        (
+            {"Entitlements": {APP_ID: "TEAM.*", "com.apple.developer.associated-domains": ["a", "b"]}},
+            {APP_ID: "TEAM.x", "com.apple.developer.associated-domains": ["a"], PKC: None},
+            None,
+        ),
+        (
+            {"Entitlements": {APP_ID: "TEAM.*", "com.apple.developer.associated-domains": ["a"]}},
+            {APP_ID: "TEAM.x", "com.apple.developer.associated-domains": ["a", "b"], PKC: None},
+            "associated-domains",
+        ),
+    ),
+)
+def test_check_profile_matches_app(profile_changes, entitlements_changes, expected):
+    profile = {**GOOD_PROFILE, **profile_changes}
+    entitlements = {**GOOD_ENTITLEMENTS, **entitlements_changes}
+    if profile_changes.get("ExpirationDate", 1) is None:
+        del profile["ExpirationDate"]
+    # a None in entitlements_changes means "remove"
+    entitlements = {k: v for k, v in entitlements.items() if v is not None}
+    problems = hs.check_profile_matches_app(profile, b"signer", entitlements)
+    if expected is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1 and expected in problems[0]
+
+
+def write_fake_profile(path, profile):
+    """Write a profile as a CMS-ish blob: binary junk around the XML plist."""
+    path.write_bytes(b"\x30\x82junk" + plistlib.dumps(profile) + b"\x00trailer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "profile_certs, entitlements, error",
+    (
+        ([b"signer"], GOOD_ENTITLEMENTS, None),
+        ([b"old"], GOOD_ENTITLEMENTS, "DeveloperCertificates"),
+        ([b"signer"], None, None),  # signed without entitlements
+    ),
+)
+async def test_verify_provisioning_profile(mocker, tmp_path, profile_certs, entitlements, error):
+    profile_path = tmp_path / "embedded.provisionprofile"
+    write_fake_profile(profile_path, {**GOOD_PROFILE, "DeveloperCertificates": profile_certs})
+
+    async def mock_run_command(cmd, cwd=None, **kwargs):
+        assert cmd[0] == "codesign"
+        if "--entitlements" in cmd:
+            assert "--xml" in cmd
+            if entitlements is not None:
+                with open(cmd[cmd.index("--entitlements") + 1], "wb") as fh:
+                    plistlib.dump(entitlements, fh)
+        else:
+            Path(cmd[2].split("=", 1)[1] + "0").write_bytes(b"signer")
+
+    mocker.patch.object(hs, "run_command", new=mock_run_command)
+    if error is None:
+        await hs.verify_provisioning_profile(profile_path, "app")
+    else:
+        with pytest.raises(IScriptError, match=error):
+            await hs.verify_provisioning_profile(profile_path, "app")
+
+
+def test_load_provisioning_profile_no_plist(tmp_path):
+    path = tmp_path / "bad.provisionprofile"
+    path.write_bytes(b"not a profile")
+    with pytest.raises(ValueError):
+        hs.load_provisioning_profile(path)
+
+
+@pytest.mark.asyncio
+async def test_sign_hardened_behavior_profile_in_every_app(mocker, tmp_path):
+    """With several apps in one task (e.g. l10n chunks), each one gets the worker's profile and is verified."""
+    work_dir = tmp_path / "work"
+    artifact_dir = tmp_path / "artifact"
+    makedirs(work_dir)
+    makedirs(artifact_dir)
+    sign_config = {
+        "designated_requirements": "",
+        "signing_keychain": "keychain_path",
+        "sign_with_entitlements": False,
+        "identity": "id",
+        "keychain_password": "keychain_password",
+        "pkg_cert_id": "cert_id",
+    }
+    config = {"artifact_dir": str(artifact_dir), "work_dir": str(work_dir), "mac_config": {"dep": sign_config}}
+    locales = ("de", "fr", "it")
+    pprofile = {"profile_name": "comexamplehelloworld.provisionprofile", "target_path": "/Contents/embedded.provisionprofile"}
+    task = {
+        "scopes": ["project:releng:signing:cert:dep-signing"],
+        "payload": {
+            "upstreamArtifacts": [
+                {"taskId": f"task-{locale}", "paths": [f"public/build/{locale}/example.tar.gz"], "formats": ["macapp"]} for locale in locales
+            ],
+            "behavior": "mac_sign_hardened",
+            "hardened-sign-config": [dict(_base_hs)],
+            "provisioning-profile-config": [pprofile],
+        },
+    }
+    symlink_upstream(config, task)
+    profile_dir = tmp_path / "provisionprofiles"
+    makedirs(profile_dir)
+    (profile_dir / pprofile["profile_name"]).write_bytes(b"worker profile")
+
+    async def mock_download_signing_resources(*_):
+        return {}
+
+    verified = []
+
+    async def mock_verify_provisioning_profile(profile_path, app_path):
+        verified.append((Path(profile_path).read_bytes(), app_path))
+
+    mocker.patch.object(hs, "download_signing_resources", new=mock_download_signing_resources)
+    mocker.patch.object(hs, "get_upstream_signing_resources", return_value={})
+    mocker.patch.object(hs, "unlock_keychain", new=noop_async)
+    mocker.patch.object(hs, "update_keychain_search_path", new=noop_async)
+    mocker.patch.object(hs, "get_sign_config", return_value=sign_config)
+    mocker.patch.object(hs, "run_command", new=noop_async)
+    mocker.patch.object(hs, "verify_provisioning_profile", new=mock_verify_provisioning_profile)
+
+    apps = await hs.sign_hardened_behavior(config, task)
+
+    assert len(apps) == len(locales)
+    assert sorted(app.app_path for app in apps) == sorted(app_path for _, app_path in verified)
+    for app in apps:
+        assert (Path(app.app_path) / "Contents" / "embedded.provisionprofile").read_bytes() == b"worker profile"
+    assert all(content == b"worker profile" for content, _ in verified)
