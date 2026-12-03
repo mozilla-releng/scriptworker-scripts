@@ -576,6 +576,45 @@ async def test_sign_widevine(context, mocker, filename, fmt, raises, should_sign
         await sign.sign_widevine(context, filename, fmt)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ("target.zip", "target.tar.xz"))
+@pytest.mark.parametrize(
+    "extra_blessed,expected",
+    (
+        (None, {"a/firefox.exe": False, "a/xul.dll": False, "a/plugin-container.exe": True}),
+        (["firefox.exe"], {"a/firefox.exe": True, "a/xul.dll": False, "a/plugin-container.exe": True}),
+    ),
+)
+async def test_sign_widevine_extra_blessed(context, mocker, filename, extra_blessed, expected):
+    files = ["a/firefox.exe", "a/xul.dll", "a/plugin-container.exe", "a/other.dll"]
+    signed = {}
+
+    async def fake_filelist(*args, **kwargs):
+        return list(files)
+
+    async def fake_sign(_, from_, blessed, fmt, to=None):
+        signed[from_] = blessed
+
+    mocker.patch.object(sign, "_get_tarfile_files", new=fake_filelist)
+    mocker.patch.object(sign, "_extract_tarfile", new=fake_filelist)
+    mocker.patch.object(sign, "_get_zipfile_files", new=fake_filelist)
+    mocker.patch.object(sign, "_extract_zipfile", new=fake_filelist)
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_sign)
+    mocker.patch.object(sign, "makedirs", new=noop_sync)
+    mocker.patch.object(sign, "remove_extra_files", new=noop_sync)
+    mocker.patch.object(sign, "_update_precomplete", new=noop_sync)
+    mocker.patch.object(sign, "_create_tarfile", new=noop_async)
+    mocker.patch.object(sign, "_create_zipfile", new=noop_async)
+    mocker.patch.object(os.path, "isfile", return_value=True)
+
+    await sign.sign_widevine(context, filename, "autograph_widevine", widevine_extra_blessed=extra_blessed)
+    assert signed == expected
+
+
+def test_widevine_optionally_blessed_files_are_already_signed():
+    assert set(sign._WIDEVINE_OPTIONALLY_BLESSED_FILENAMES) <= set(sign._WIDEVINE_NONBLESSED_FILENAMES)
+
+
 # _should_sign_windows {{{1
 @pytest.mark.parametrize(
     "filenames,expected", ((("firefox", "libclearkey.dylib", "D3DCompiler_42.dll", "msvcblah.dll"), False), (("firefox.dll", "foo.exe"), True))

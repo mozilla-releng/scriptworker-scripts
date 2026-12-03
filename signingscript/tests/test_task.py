@@ -67,6 +67,13 @@ def task_defn_authenticode_comment():
     }
 
 
+@pytest.fixture(scope="function")
+def task_defn_widevine_extra_blessed(task_defn):
+    task_defn["payload"]["upstreamArtifacts"][0]["paths"] = ["public/build/target.zip"]
+    task_defn["payload"]["upstreamArtifacts"][0]["widevine_extra_blessed"] = ["firefox.exe"]
+    return task_defn
+
+
 # task_cert_type {{{1
 def test_task_cert_type(context):
     context.task = {"scopes": [TEST_CERT_TYPE]}
@@ -254,3 +261,29 @@ def test_build_filelist_dict_comment(context, task_defn_authenticode_comment):
 
     # Now ok
     assert stask.build_filelist_dict(context) == expected
+
+
+def test_build_filelist_dict_widevine_extra_blessed(context, task_defn_widevine_extra_blessed):
+    full_path = os.path.join(context.config["work_dir"], "cot", "VALID_TASK_ID", "public/build/target.zip")
+    mkdir(os.path.dirname(full_path))
+    with open(full_path, "w") as fh:
+        fh.write("foo")
+    context.task = task_defn_widevine_extra_blessed
+    artifact = context.task["payload"]["upstreamArtifacts"][0]
+
+    with pytest.raises(TaskVerificationError, match="without a widevine format"):
+        stask.build_filelist_dict(context)
+
+    artifact["formats"] = ["gcp_prod_autograph_authenticode_202412", "gcp_prod_autograph_widevine"]
+    artifact["widevine_extra_blessed"] = ["firefox.exe", "xul.dll"]
+    with pytest.raises(TaskVerificationError, match="disallowed files \\['xul.dll'\\]"):
+        stask.build_filelist_dict(context)
+
+    artifact["widevine_extra_blessed"] = ["firefox.exe"]
+    assert stask.build_filelist_dict(context) == {
+        "public/build/target.zip": {
+            "full_path": full_path,
+            "formats": ["gcp_prod_autograph_authenticode_202412", "gcp_prod_autograph_widevine"],
+            "widevine_extra_blessed": ["firefox.exe"],
+        }
+    }
