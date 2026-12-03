@@ -1,11 +1,9 @@
 {
     "work_dir": "/tmp/githubscript/work_dir",
     "github_projects": {
-        "xpi": {
+        "mozilla-extensions/privileged-test-xpi": {
           "allowed_actions": ["release"],
           "github_token": "SOME_TOKEN",
-          "github_owner": "mozilla-extensions",
-          "github_repo_name": "privileged-test-xpi",
           "contact_github": true
         }
     },
