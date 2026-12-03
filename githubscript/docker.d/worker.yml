@@ -3,19 +3,23 @@ verbose: { "$eval": "VERBOSE == 'true'" }
 github_projects:
   $switch:
     'COT_PRODUCT == "mobile" && ENV == "prod"':
+      # Deprecated, remove once tasks use the owner/repo form.
       firefox-ios:
         allowed_actions: ["release"]
         github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_PROD" }
         github_owner: mozilla-mobile
         github_repo_name: firefox-ios
         contact_github: true
-    'COT_PRODUCT == "mobile" && ENV == "fake-prod"':
-      mock:
+      mozilla-mobile/firefox-ios:
         allowed_actions: ["release"]
-        github_token: dummy
-        github_owner: non-existing-owner
-        github_repo_name: non-existing-repo
-        contact_github: false
+        github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_PROD" }
+        contact_github: true
+    'COT_PRODUCT == "mobile" && ENV == "fake-prod"':
+      mozilla-mobile/staging-firefox-ios:
+        allowed_actions: ["release"]
+        github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_STAGING" }
+        contact_github: true
+      # Deprecated, remove once tasks use the owner/repo form.
       staging-firefox-ios:
         allowed_actions: ["release"]
         github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_STAGING" }
@@ -23,12 +27,11 @@ github_projects:
         github_repo_name: staging-firefox-ios
         contact_github: true
     'COT_PRODUCT == "mobile" && ENV == "dev"':
-      mock:
+      mozilla-mobile/staging-firefox-ios:
         allowed_actions: ["release"]
-        github_token: dummy
-        github_owner: non-existing-owner
-        github_repo_name: non-existing-repo
-        contact_github: false
+        github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_STAGING" }
+        contact_github: true
+      # Deprecated, remove once tasks use the owner/repo form.
       staging-firefox-ios:
         allowed_actions: ["release"]
         github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_STAGING" }
@@ -40,19 +43,16 @@ github_projects:
         allowed_actions: ["release"]
         github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_PROD" }
         contact_github: true
-        allow_github_repo_override: true
     'COT_PRODUCT == "xpi" && ENV == "fake-prod"':
       mozilla-releng/staging-xpi-*:
         allowed_actions: ["release"]
         github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_STAGING" }
         contact_github: true
-        allow_github_repo_override: true
     'COT_PRODUCT == "xpi" && ENV == "dev"':
       mozilla-releng/staging-xpi-*:
         allowed_actions: ["release"]
         github_token: { "$eval": "GITHUB_TOKEN_WRITE_ACCESS_STAGING" }
         contact_github: true
-        allow_github_repo_override: true
 
 taskcluster_scope_prefixes:
   $switch:

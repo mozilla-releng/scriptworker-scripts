@@ -6,209 +6,90 @@ from scriptworker_client.exceptions import TaskVerificationError
 import githubscript.release_config as release_config
 
 
-@pytest.mark.parametrize(
-    "product_config, task_payload, expected_result",
-    (
-        (
-            {
-                "github_owner": "some_owner",
-                "github_repo_name": "some_repo",
-                "github_token": "some_secret_token",
-                "contact_github": True,
-            },
-            {
-                "gitRevision": "somecommithash",
-                "gitTag": "v1.0.0",
-                "isPrerelease": False,
-                "releaseName": "SomeProduct v1.0.0",
-            },
-            {
-                "artifacts": [
-                    {
-                        "content_type": "application/vnd.android.package-archive",
-                        "local_path": "/dummy/path/to.apk",
-                        "name": "somme_pretty_name.apk",
-                        "size": 9000,
-                    },
-                ],
-                "contact_github": True,
-                "git_revision": "somecommithash",
-                "git_tag": "v1.0.0",
-                "github_owner": "some_owner",
-                "github_repo_name": "some_repo",
-                "github_token": "some_secret_token",
-                "is_prerelease": False,
-                "release_name": "SomeProduct v1.0.0",
-                "release_body": None,
-            },
-        ),
-        (
-            {
-                "github_owner": "config_owner",
-                "github_repo_name": "config_repo",
-                "allow_github_repo_override": True,
-                "github_token": "some_secret_token",
-                "contact_github": True,
-            },
-            {
-                "githubOwner": "task_owner",
-                "githubRepoName": "task_repo",
-                "gitRevision": "somecommithash",
-                "gitTag": "v1.0.0",
-                "isPrerelease": False,
-                "releaseName": "SomeProduct v1.0.0",
-            },
-            {
-                "artifacts": [
-                    {
-                        "content_type": "application/vnd.android.package-archive",
-                        "local_path": "/dummy/path/to.apk",
-                        "name": "somme_pretty_name.apk",
-                        "size": 9000,
-                    },
-                ],
-                "contact_github": True,
-                "git_revision": "somecommithash",
-                "git_tag": "v1.0.0",
-                "github_owner": "task_owner",
-                "github_repo_name": "task_repo",
-                "github_token": "some_secret_token",
-                "is_prerelease": False,
-                "release_name": "SomeProduct v1.0.0",
-                "release_body": None,
-            },
-        ),
-        (
-            {
-                "github_owner": "config_owner",
-                "github_repo_name": "config_repo",
-                "allow_github_repo_override": False,
-                "github_token": "some_secret_token",
-                "contact_github": True,
-            },
-            {
-                "githubOwner": "task_owner",
-                "githubRepoName": "task_repo",
-                "gitRevision": "somecommithash",
-                "gitTag": "v1.0.0",
-                "isPrerelease": False,
-                "releaseName": "SomeProduct v1.0.0",
-            },
-            {
-                "artifacts": [
-                    {
-                        "content_type": "application/vnd.android.package-archive",
-                        "local_path": "/dummy/path/to.apk",
-                        "name": "somme_pretty_name.apk",
-                        "size": 9000,
-                    },
-                ],
-                "github_owner": "config_owner",
-                "github_repo_name": "config_repo",
-                "contact_github": True,
-                "git_revision": "somecommithash",
-                "git_tag": "v1.0.0",
-                "github_token": "some_secret_token",
-                "is_prerelease": False,
-                "release_name": "SomeProduct v1.0.0",
-                "release_body": None,
-            },
-        ),
-        (
-            {
-                "github_owner": "config_owner",
-                "github_repo_name": "config_repo",
-                "allow_github_repo_override": False,
-                "github_token": "some_secret_token",
-                "contact_github": True,
-            },
-            {
-                "githubOwner": "task_owner",
-                "githubRepoName": "task_repo",
-                "gitRevision": "somecommithash",
-                "gitTag": "v1.0.0",
-                "isPrerelease": False,
-                "releaseName": "SomeProduct v1.0.0",
-                "releaseBody": "Some body",
-            },
-            {
-                "artifacts": [
-                    {
-                        "content_type": "application/vnd.android.package-archive",
-                        "local_path": "/dummy/path/to.apk",
-                        "name": "somme_pretty_name.apk",
-                        "size": 9000,
-                    },
-                ],
-                "github_owner": "config_owner",
-                "github_repo_name": "config_repo",
-                "contact_github": True,
-                "git_revision": "somecommithash",
-                "git_tag": "v1.0.0",
-                "github_token": "some_secret_token",
-                "is_prerelease": False,
-                "release_name": "SomeProduct v1.0.0",
-                "release_body": "Some body",
-            },
-        ),
-    ),
-)
-def test_release_config(monkeypatch, product_config, task_payload, expected_result):
-    def _dummy_get_artifacts(*args, **kwargs):
-        return [{"content_type": "application/vnd.android.package-archive", "local_path": "/dummy/path/to.apk", "name": "somme_pretty_name.apk", "size": 9000}]
+PRODUCT_CONFIG = {
+    "github_token": "some_secret_token",
+    "contact_github": True,
+}
 
-    monkeypatch.setattr(release_config, "_get_artifacts", _dummy_get_artifacts)
+TASK_PAYLOAD = {
+    "gitRevision": "somecommithash",
+    "gitTag": "v1.0.0",
+    "isPrerelease": False,
+    "releaseName": "SomeProduct v1.0.0",
+}
 
-    config = {}
-
-    assert release_config.get_release_config(product_config, task_payload, config) == expected_result
+ARTIFACTS = [{"content_type": "application/vnd.android.package-archive", "local_path": "/dummy/path/to.apk", "name": "somme_pretty_name.apk", "size": 9000}]
 
 
 @pytest.mark.parametrize(
-    "product_config, task_payload",
+    "extra_payload, expected_extra",
     (
-        (
-            {
-                "allow_github_repo_override": False,
-                "github_token": "some_secret_token",
-                "contact_github": True,
-            },
-            {
-                "githubOwner": "some_owner",
-                "githubRepoName": "some_repo",
-                "gitRevision": "somecommithash",
-                "gitTag": "v1.0.0",
-                "isPrerelease": False,
-                "releaseName": "SomeProduct v1.0.0",
-            },
-        ),
-        (
-            {
-                "github_owner": "some_owner",
-                "github_repo_name": "some_repo",
-                "allow_github_repo_override": True,
-                "github_token": "some_secret_token",
-                "contact_github": True,
-            },
-            {
-                "gitRevision": "somecommithash",
-                "gitTag": "v1.0.0",
-                "isPrerelease": False,
-                "releaseName": "SomeProduct v1.0.0",
-            },
-        ),
+        ({}, {}),
+        ({"githubOwner": "some_owner", "githubRepoName": "some_repo"}, {}),
+        ({"releaseBody": "Some body"}, {"release_body": "Some body"}),
     ),
 )
-def test_release_config_override_missing_key(monkeypatch, product_config, task_payload):
-    def _dummy_get_artifacts(*args, **kwargs):
-        return [{"content_type": "application/vnd.android.package-archive", "local_path": "/dummy/path/to.apk", "name": "somme_pretty_name.apk", "size": 9000}]
+def test_release_config(monkeypatch, extra_payload, expected_extra):
+    monkeypatch.setattr(release_config, "_get_artifacts", lambda *args, **kwargs: ARTIFACTS)
 
-    monkeypatch.setattr(release_config, "_get_artifacts", _dummy_get_artifacts)
+    expected = {
+        "artifacts": ARTIFACTS,
+        "contact_github": True,
+        "git_revision": "somecommithash",
+        "git_tag": "v1.0.0",
+        "github_owner": "some_owner",
+        "github_repo_name": "some_repo",
+        "github_token": "some_secret_token",
+        "is_prerelease": False,
+        "release_name": "SomeProduct v1.0.0",
+        "release_body": None,
+        **expected_extra,
+    }
+    assert release_config.get_release_config(PRODUCT_CONFIG, {**TASK_PAYLOAD, **extra_payload}, {}, "some_owner/some_repo") == expected
 
-    config = {}
 
-    with pytest.raises(TaskVerificationError):
-        release_config.get_release_config(product_config, task_payload, config)
+LEGACY_CONFIG = {"github_owner": "config_owner", "github_repo_name": "config_repo"}
+
+
+@pytest.mark.parametrize(
+    "product_config, project, task_payload, expectation, expected_result",
+    (
+        ({}, "some_owner/some_repo", {}, does_not_raise(), ("some_owner", "some_repo")),
+        ({}, "some_owner/some_repo", {"githubOwner": "some_owner", "githubRepoName": "some_repo"}, does_not_raise(), ("some_owner", "some_repo")),
+        # The deprecated payload fields are ignored.
+        ({}, "some_owner/some_repo", {"githubOwner": "other_owner", "githubRepoName": "other_repo"}, does_not_raise(), ("some_owner", "some_repo")),
+        ({}, "some_owner/", {}, pytest.raises(TaskVerificationError), None),
+        ({}, "/some_repo", {}, pytest.raises(TaskVerificationError), None),
+        ({}, "some_owner/some_repo/extra", {}, pytest.raises(TaskVerificationError), None),
+        # The config is ignored for owner/repo projects.
+        (LEGACY_CONFIG, "some_owner/some_repo", {}, does_not_raise(), ("some_owner", "some_repo")),
+        # Legacy projects are looked up in the config.
+        (LEGACY_CONFIG, "legacy", {}, does_not_raise(), ("config_owner", "config_repo")),
+        (LEGACY_CONFIG, "legacy", {"githubOwner": "config_owner", "githubRepoName": "config_repo"}, does_not_raise(), ("config_owner", "config_repo")),
+        (LEGACY_CONFIG, "legacy", {"githubOwner": "other_owner", "githubRepoName": "other_repo"}, does_not_raise(), ("config_owner", "config_repo")),
+        ({}, "legacy", {}, pytest.raises(TaskVerificationError), None),
+        ({"github_owner": "config_owner"}, "legacy", {}, pytest.raises(TaskVerificationError), None),
+        ({"github_repo_name": "config_repo"}, "legacy", {}, pytest.raises(TaskVerificationError), None),
+    ),
+)
+def test_get_repo(product_config, project, task_payload, expectation, expected_result):
+    with expectation:
+        assert release_config.get_repo(product_config, task_payload, project) == expected_result
+
+
+def test_get_repo_legacy_warns(caplog):
+    release_config.get_repo(LEGACY_CONFIG, {}, "legacy")
+    assert "deprecated" in caplog.text
+
+
+def test_get_repo_payload_fields_warn(caplog):
+    release_config.get_repo({}, {"githubOwner": "some_owner"}, "some_owner/some_repo")
+    assert "Ignoring deprecated githubOwner/githubRepoName" in caplog.text
+
+
+def test_get_repo_no_warning(caplog):
+    release_config.get_repo({}, {}, "some_owner/some_repo")
+    assert caplog.text == ""
 
 
 def test_get_artifacts(monkeypatch):
