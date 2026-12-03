@@ -11,9 +11,19 @@ from githubscript.script import main
 
 
 @pytest.fixture
+def project():
+    return "mozilla-mobile/reference-browser"
+
+
+@pytest.fixture
 def config():
     return {
         "github_projects": {
+            "mozilla-mobile/reference-browser": {
+                "allowed_actions": ["release"],
+                "github_token": "SOME_TOKEN",
+                "contact_github": True,
+            },
             "reference-browser": {
                 "allowed_actions": ["release"],
                 "github_token": "SOME_TOKEN",
@@ -28,10 +38,10 @@ def config():
 
 
 @pytest.fixture
-def task():
+def task(project):
     return {
         "dependencies": ["dependency-task-id"],
-        "scopes": ["project:mobile:reference-browser:releng:github:project:reference-browser", "project:mobile:reference-browser:releng:github:action:release"],
+        "scopes": [f"project:mobile:reference-browser:releng:github:project:{project}", "project:mobile:reference-browser:releng:github:action:release"],
         "payload": {
             "artifactMap": [
                 {
@@ -64,6 +74,7 @@ class _GitHubClient:
 
     @classmethod
     def repository(cls, *args, **kwargs):
+        cls._repository.repository_args = args
         return cls._repository
 
     @classmethod
@@ -147,6 +158,7 @@ def scriptworker_config(tmp_path, config, task):
     yield config_path
 
 
+@pytest.mark.parametrize("project", ("mozilla-mobile/reference-browser", "reference-browser"))
 def test_main_create_release(github3_repo_mock, retry_client_mock, valid_release_mock, valid_release_with_assets_mock, scriptworker_config):
     github3_repo_mock.release_from_tag.side_effect = [
         NotFoundError(MagicMock()),
@@ -158,6 +170,7 @@ def test_main_create_release(github3_repo_mock, retry_client_mock, valid_release
     github3_repo_mock.create_release.assert_called_once_with(
         tag_name="v5.2.0", name="Firefox 5.2", draft=False, prerelease=False, target_commitish="b94cfdf06be2be4b5a3c83ab4095eb2ecde7ba71"
     )
+    assert github3_repo_mock.repository_args == ("mozilla-mobile", "reference-browser")
     assert github3_repo_mock.edit.call_count == 0
     assert valid_release_mock.upload_asset.call_count == 2
 

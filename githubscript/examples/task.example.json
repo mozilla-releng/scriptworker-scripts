@@ -37,10 +37,8 @@
       }
     ],
     "gitRevision": "96c2263a5ca9da43e64647d10b7511b1fcf50e7f",
-    "githubOwner": "mozilla-extensions",
     "releaseName": "privileged-test-xpi-4.0-build1",
     "isPrerelease": false,
-    "githubRepoName": "privileged-test-xpi",
     "upstreamArtifacts": [
       {
         "paths": [
