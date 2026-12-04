@@ -13,7 +13,7 @@ from mozapkpublisher.common.utils import file_sha256sum
 
 from .auth import create_jwt
 from .content_info import AppContentInfo
-from .error import HuaweiUpdateException, HuaweiUploadException
+from .error import HuaweiException, HuaweiUpdateException, HuaweiUploadException
 from .result_codes import (
     PACKAGE_COMPILING,
     PACKAGE_PROCESSING_MESSAGES,
@@ -52,6 +52,39 @@ PHASED_ROLLOUT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 SUBMIT_MINIMUM_RETRY_DELAY = 120
 SUBMIT_RETRY_DELAY = 120
 SUBMIT_RETRY_TIMEOUT = 600
+
+# `app-submit` can time out after AppGallery has already accepted the submission. A
+# submitted version can no longer be edited, so binding or submitting it again would
+# fail. Instead, `app-info` is polled to find out whether the submission went through.
+# The two-minute gap between `app-submit` calls does not apply to `app-info`, so it is
+# polled more often.
+SUBMIT_CONFIRMATION_POLL_DELAY = 30
+SUBMIT_CONFIRMATION_TIMEOUT = 600
+
+# HTTP statuses that mean the request reached a server but timed out before an answer:
+# 408 from AppGallery itself, 504 from a gateway in front of it. Either way the submission
+# may have gone through.
+AMBIGUOUS_SUBMIT_STATUSES = (408, 504)
+
+
+def _submission_may_have_been_received(error):
+    """
+    Whether AppGallery may have accepted the submission even though `app-submit` failed.
+
+    True for an HTTP 408 or 504, and for any client-side timeout except a connection
+    timeout. A connection timeout means the request was never sent.
+    """
+    if isinstance(error, aiohttp.ClientResponseError):
+        return error.status in AMBIGUOUS_SUBMIT_STATUSES
+    if isinstance(error, aiohttp.ConnectionTimeoutError):
+        return False
+    return isinstance(error, TimeoutError)
+
+
+def _describe_error(error):
+    """Return "ExceptionName: message", or only the name when the message is empty, as it often is for a timeout."""
+    message = str(error)
+    return "{}: {}".format(type(error).__name__, message) if message else type(error).__name__
 
 
 def _is_package_still_processing(ret):
@@ -157,10 +190,12 @@ class HuaweiAppGallery:
             logger.warning("Binaries were uploaded but NOT submitted for release. Pass `--submit` to release them.")
             return
 
+        version_codes = [metadata["version_code"] for _, metadata in apks]
+
         if rollout_rate is None:
             schedule = " at {}".format(scheduled_release_date.isoformat()) if scheduled_release_date is not None else ""
             logger.info("Submitting app %s for a FULL release to all users%s...", app_id, schedule)
-            await self.submit_app(app_id, RELEASE_TYPE_FULL_ROLLOUT, release_time=scheduled_release_date)
+            await self.submit_app(app_id, RELEASE_TYPE_FULL_ROLLOUT, release_time=scheduled_release_date, version_codes=version_codes)
             logger.info("Submitted app %s for full release%s", app_id, schedule)
         else:
             logger.info(
@@ -169,10 +204,10 @@ class HuaweiAppGallery:
                 rollout_rate,
                 PHASED_ROLLOUT_WINDOW.days,
             )
-            await self.submit_app(app_id, RELEASE_TYPE_PHASED_ROLLOUT, build_phased_release(rollout_rate))
+            await self.submit_app(app_id, RELEASE_TYPE_PHASED_ROLLOUT, build_phased_release(rollout_rate), version_codes=version_codes)
             logger.info("Submitted app %s for a phased release to %s%% of users", app_id, rollout_rate)
 
-    async def submit_app(self, app_id, release_type, phased_release=None, release_time=None):
+    async def submit_app(self, app_id, release_type, phased_release=None, release_time=None, *, version_codes):
         """
         Submit the app for release once AppGallery has finished parsing the binary that
         was just bound to it.
@@ -184,6 +219,13 @@ class HuaweiAppGallery:
 
         A `release_time` is re-checked before every attempt, since the upload and the
         retries can outlast it.
+
+        An attempt that times out may still have been accepted, so it is not retried.
+        `confirm_submission` checks `app-info` for one of `version_codes` (those of the
+        binaries just bound) instead, and fails if it cannot confirm the submission.
+
+        Returns the `app-submit` body, or None when the submission was confirmed through
+        `app-info`.
 
         https://developer.huawei.com/consumer/en/doc/AppGallery-connect-References/agcapi-app-submit-0000001158245061
         """
@@ -197,7 +239,14 @@ class HuaweiAppGallery:
                     consequence="the binary was left uploaded but NOT submitted (it can still be submitted from the AppGallery Connect console)",
                 )
 
-            body = await self.api.submit_app(app_id, release_type=release_type, phased_release=phased_release, release_time=release_time, check_ret=False)
+            try:
+                body = await self.api.submit_app(app_id, release_type=release_type, phased_release=phased_release, release_time=release_time, check_ret=False)
+            except (aiohttp.ClientResponseError, TimeoutError) as error:
+                if not _submission_may_have_been_received(error):
+                    raise
+                await self.confirm_submission(app_id, version_codes, error, release_time)
+                return None
+
             ret = body.get("ret") or {}
 
             if not _is_package_still_processing(ret):
@@ -217,6 +266,72 @@ class HuaweiAppGallery:
                 SUBMIT_RETRY_DELAY,
             )
             await asyncio.sleep(SUBMIT_RETRY_DELAY)
+
+    async def confirm_submission(self, app_id, version_codes, submit_error, release_time=None):
+        """
+        Check `app-info` to find out whether AppGallery accepted a submission even
+        though its `app-submit` call failed with `submit_error`.
+
+        Returns as soon as `releaseState` shows that one of `version_codes` was submitted
+        (see `AppContentInfo.submitted_version_code`). On any other result, such as a
+        draft, a different version under review or a failed query, `app-info` is queried
+        again every `SUBMIT_CONFIRMATION_POLL_DELAY` seconds. After
+        `SUBMIT_CONFIRMATION_TIMEOUT` seconds it raises a `HuaweiUpdateException` that
+        names `submit_error` and the last result seen. Nothing is uploaded, bound or
+        submitted again.
+
+        app-info does not report when a full release is scheduled. If the submission is
+        confirmed and `release_time` is set, a warning says the release time could not be
+        checked.
+
+        https://developer.huawei.com/consumer/en/doc/AppGallery-connect-References/agcapi-app-info-query-0000001158365045
+        """
+        expected = {str(code) for code in version_codes}
+        logger.warning(
+            "app-submit for app %s failed with %s, but AppGallery may still have accepted the submission. "
+            "Checking app-info for version code(s) %s for up to %s seconds instead of submitting again.",
+            app_id,
+            _describe_error(submit_error),
+            ", ".join(sorted(expected)),
+            SUBMIT_CONFIRMATION_TIMEOUT,
+        )
+        deadline = time.monotonic() + SUBMIT_CONFIRMATION_TIMEOUT
+
+        while True:
+            try:
+                app_info = await self.api.get_app_info(app_id)
+            except (HuaweiException, aiohttp.ClientError, TimeoutError) as error:
+                last_observed = "the app-info query failed with {}".format(_describe_error(error))
+            else:
+                submitted = app_info.submitted_version_code
+                if submitted is not None and str(submitted) in expected:
+                    logger.info("AppGallery accepted the submission: app-info reports %s.", app_info.describe_release())
+                    if release_time is not None:
+                        logger.warning(
+                            "app-info does not report when a full release is scheduled to go live, so it cannot confirm that version "
+                            "code %s will be released at %s rather than as soon as it passes review. Check the release time in AppGallery Connect.",
+                            submitted,
+                            release_time.isoformat(),
+                        )
+                    return
+                last_observed = "app-info reported {}".format(app_info.describe_release())
+
+            if time.monotonic() >= deadline:
+                raise HuaweiUpdateException(
+                    "app-submit for app {} failed with {}, and app-info did not confirm within {} seconds that AppGallery accepted "
+                    "version code(s) {}. Last observed: {}. AppGallery may still have accepted the submission, so nothing was "
+                    "submitted again. Check the version in AppGallery Connect before re-running this task, which would upload, "
+                    "bind and submit the binary again.".format(
+                        app_id,
+                        _describe_error(submit_error),
+                        SUBMIT_CONFIRMATION_TIMEOUT,
+                        ", ".join(sorted(expected)),
+                        last_observed,
+                    )
+                ) from submit_error
+
+            logger.info("The submission is not confirmed yet: %s. Checking again in %s seconds.", last_observed, SUBMIT_CONFIRMATION_POLL_DELAY)
+            await asyncio.sleep(SUBMIT_CONFIRMATION_POLL_DELAY)
 
     async def upload_file(self, app_id, file, name):
         """

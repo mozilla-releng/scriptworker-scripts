@@ -15,7 +15,7 @@ from mozapkpublisher.huawei_api import (
     build_phased_release,
 )
 from mozapkpublisher.huawei_api.error import HuaweiUpdateException
-from .common import basic_auth_headers
+from .common import basic_auth_headers, recorded_calls
 
 APP_ID = "appid-1"
 PACKAGE_NAME = "org.mozilla.firefox"
@@ -199,6 +199,29 @@ async def test_upload_apks_binds_every_architecture_to_the_release(responses_moc
             ],
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_submission_is_confirmed_without_uploading_binding_or_submitting_again(responses_mock, apk_path, mock_jwt):
+    """`upload_apks` takes the version code to confirm from the uploaded APK's metadata (1000 here)."""
+    _register_upload_chain(responses_mock, _sha256(apk_path))
+    app_submit_url = f"https://connect-api.cloud.huawei.com/api/publish/v2/app-submit?appId={APP_ID}&releaseType={RELEASE_TYPE_FULL_ROLLOUT}"
+    app_info_url = f"https://connect-api.cloud.huawei.com/api/publish/v2/app-info?appId={APP_ID}"
+    responses_mock.post(app_submit_url, status=408, payload={"message": "Request Timeout."})
+    responses_mock.get(
+        app_info_url,
+        payload={"ret": {"code": 0, "msg": "success"}, "appInfo": {"appId": APP_ID, "releaseState": 5, "versionCode": 1000, "onShelfVersionCode": 900}},
+    )
+
+    # A zero deadline makes a wrong version code fail on the first poll instead of polling for real.
+    with mock.patch.object(mozapkpublisher.huawei_api, "SUBMIT_CONFIRMATION_TIMEOUT", 0):
+        async with HuaweiAppGallery(CREDENTIALS) as huawei:
+            await huawei.upload_apks(PACKAGE_NAME, [(_FileDescriptor(apk_path), _apk_metadata())], None, submit=True)
+
+    assert len(recorded_calls(responses_mock, "POST", UPLOAD_URL)) == 1
+    assert len(recorded_calls(responses_mock, "PUT", f"https://connect-api.cloud.huawei.com/api/publish/v2/app-file-info?appId={APP_ID}")) == 1
+    assert len(recorded_calls(responses_mock, "POST", app_submit_url)) == 1
+    assert len(recorded_calls(responses_mock, "GET", app_info_url)) == 1
 
 
 def test_release_type_constants_match_the_documented_api_values():
