@@ -32,7 +32,7 @@ async def async_main(config, task):
                     raise TaskError(f'project "{project}" matches multiple configs in "{projects}"')
                 project_config = config["github_projects"][p]
 
-    release_config = get_release_config(project_config, task["payload"], config)
+    release_config = get_release_config(project_config, task["payload"], config, project)
 
     contact_github = bool(release_config.get("contact_github"))
     _warn_contact_github(contact_github)
