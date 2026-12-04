@@ -19,6 +19,8 @@ from .common import recorded_calls
 
 CREDENTIALS = {"key_id": "k", "sub_account": "s", "private_key": "x"}
 APP_SUBMIT_URL = "https://connect-api.cloud.huawei.com/api/publish/v2/app-submit?appId=appid-1&releaseType=1"
+# `submit_app` requires the version codes just bound. Only a timed-out submit reads them.
+VERSION_CODES = ["2016200154"]
 
 # The message Huawei really returns while a package is being parsed.
 STILL_PROCESSING = {
@@ -77,7 +79,7 @@ async def test_submit_retries_while_the_package_is_processed(responses_mock, moc
     responses_mock.post(APP_SUBMIT_URL, payload=SUCCESS)
 
     async with HuaweiAppGallery(CREDENTIALS) as huawei:
-        assert await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT) == SUCCESS
+        assert await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, version_codes=VERSION_CODES) == SUCCESS
 
     assert len(recorded_calls(responses_mock, "POST", APP_SUBMIT_URL)) == 3
 
@@ -98,7 +100,7 @@ async def test_every_retry_keeps_the_scheduled_release_time(responses_mock, mock
     with mock.patch("mozapkpublisher.common.schedule.datetime") as schedule_datetime:
         schedule_datetime.now.return_value = RELEASE_TIME - timedelta(days=1)
         async with HuaweiAppGallery(CREDENTIALS) as huawei:
-            await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, release_time=RELEASE_TIME)
+            await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, release_time=RELEASE_TIME, version_codes=VERSION_CODES)
 
     assert len(recorded_calls(responses_mock, "POST", SCHEDULED_APP_SUBMIT_URL)) == 2
 
@@ -113,7 +115,7 @@ async def test_a_release_time_that_passes_during_the_retries_is_not_submitted(re
         schedule_datetime.now.side_effect = [RELEASE_TIME - timedelta(seconds=1), RELEASE_TIME + timedelta(seconds=1)]
         async with HuaweiAppGallery(CREDENTIALS) as huawei:
             with pytest.raises(ScheduledReleaseException, match="has passed .*, so the binary was left uploaded but NOT submitted"):
-                await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, release_time=RELEASE_TIME)
+                await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, release_time=RELEASE_TIME, version_codes=VERSION_CODES)
 
     assert len(recorded_calls(responses_mock, "POST", SCHEDULED_APP_SUBMIT_URL)) == 1
 
@@ -126,7 +128,7 @@ async def test_submit_does_not_retry_a_terminal_failure(responses_mock, mock_jwt
 
     async with HuaweiAppGallery(CREDENTIALS) as huawei:
         with pytest.raises(HuaweiException, match="registeredEntity can not be empty"):
-            await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT)
+            await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, version_codes=VERSION_CODES)
 
     assert len(recorded_calls(responses_mock, "POST", APP_SUBMIT_URL)) == 1
 
@@ -138,7 +140,7 @@ async def test_submit_succeeds_on_the_first_attempt_without_waiting(responses_mo
 
     with mock.patch.object(mozapkpublisher.huawei_api.asyncio, "sleep") as sleep_mock:
         async with HuaweiAppGallery(CREDENTIALS) as huawei:
-            await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT)
+            await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, version_codes=VERSION_CODES)
 
     sleep_mock.assert_not_called()
     assert len(recorded_calls(responses_mock, "POST", APP_SUBMIT_URL)) == 1
@@ -151,7 +153,7 @@ async def test_submit_gives_up_after_the_timeout(responses_mock, mock_jwt, no_re
     with mock.patch.object(mozapkpublisher.huawei_api, "SUBMIT_RETRY_TIMEOUT", -1):
         async with HuaweiAppGallery(CREDENTIALS) as huawei:
             with pytest.raises(HuaweiUpdateException) as exc:
-                await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT)
+                await huawei.submit_app("appid-1", RELEASE_TYPE_FULL_ROLLOUT, version_codes=VERSION_CODES)
 
     # The binary is already uploaded at this point, so the message has to say so.
     assert "AppGallery Connect console" in str(exc.value)
