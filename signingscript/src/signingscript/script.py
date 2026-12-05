@@ -73,7 +73,13 @@ async def async_main(context):
                 raise SigningScriptError("apple_notarization_stacked cannot be mixed with other signing types")
             copy_to_dir(path_dict["full_path"], context.config["work_dir"], target=path)
             log.info("signing %s", path)
-            output_files = await sign(context, os.path.join(work_dir, path), path_dict["formats"], authenticode_comment=path_dict.get("comment"))
+            output_files = await sign(
+                context,
+                os.path.join(work_dir, path),
+                path_dict["formats"],
+                authenticode_comment=path_dict.get("comment"),
+                widevine_extra_blessed=path_dict.get("widevine_extra_blessed"),
+            )
             for source in output_files:
                 source = os.path.relpath(source, work_dir)
                 copy_to_dir(os.path.join(work_dir, source), context.config["artifact_dir"], target=source)
