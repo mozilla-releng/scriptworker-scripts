@@ -358,8 +358,8 @@ async def sign_widevine_tar(context, orig_path, fmt, extra_blessed=None):
         tasks = []
         # Sign the appropriate inner files
         for from_, blessed in files_to_sign.items():
-            # Don't try to sign directories
-            if not os.path.isfile(from_):
+            # Only sign regular files
+            if os.path.islink(from_) or not os.path.isfile(from_):
                 continue
             # Move the sig location on mac. This should be noop on linux.
             to = _get_mac_sigpath(from_)
@@ -477,8 +477,8 @@ async def sign_omnija_tar(context, orig_path, fmt):
         tasks = []
         # Sign the appropriate inner files
         for from_, _ in files_to_sign.items():
-            # Don't try to sign directories
-            if not os.path.isfile(from_):
+            # Only sign regular files
+            if os.path.islink(from_) or not os.path.isfile(from_):
                 continue
             tasks.append(asyncio.ensure_future(sign_omnija_with_autograph(context, from_, fmt)))
         await raise_future_exceptions(tasks)

@@ -648,6 +648,72 @@ def test_should_sign_windows(filenames, expected):
         assert sign._should_sign_windows(f) == expected
 
 
+def _make_tarball_with_symlink(path, entries):
+    """Write a gzipped tarball of (name, contents) files and (name, None, link target) symlinks."""
+    with tarfile.open(path, mode="w:gz") as t:
+        for name, data, *link in entries:
+            info = tarfile.TarInfo(name)
+            if data is None:
+                info.type = tarfile.SYMTYPE
+                info.linkname = link[0]
+                t.addfile(info)
+            else:
+                info.size = len(data)
+                t.addfile(info, BytesIO(data))
+    return path
+
+
+@pytest.mark.asyncio
+async def test_sign_widevine_tar_skips_symlinks(context, mocker):
+    """Symlinks are repacked as they are, and never signed."""
+    path = _make_tarball_with_symlink(
+        os.path.join(context.config["work_dir"], "target.tar.gz"),
+        [
+            ("firefox/real", b"real"),
+            ("firefox/plugin-container", None, "real"),
+            ("firefox/libxul.so", b"xul"),
+            ("firefox/precomplete", b'remove "libxul.so"\nremove "plugin-container"\n'),
+        ],
+    )
+    signed = []
+
+    async def fake_sign(context, from_, blessed, fmt, to=None):
+        with open(from_, "rb") as fh:
+            data = fh.read()
+        signed.append(data)
+        with open(to, "wb") as fh:
+            fh.write(b"sig " + data)
+
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_sign)
+
+    await sign.sign_widevine(context, path, "autograph_widevine")
+
+    assert signed == [b"xul"]
+    with tarfile.open(path) as t:
+        members = {m.name: (m.type, m.linkname) for m in t}
+    assert members["firefox/plugin-container"] == (tarfile.SYMTYPE, "real")
+    assert "firefox/plugin-container.sig" not in members
+    assert "firefox/libxul.so.sig" in members
+
+
+@pytest.mark.asyncio
+async def test_sign_widevine_tar_extra_blessed_symlink(context, mocker):
+    """`widevine_extra_blessed` files must be regular files."""
+    path = _make_tarball_with_symlink(
+        os.path.join(context.config["work_dir"], "target.tar.gz"),
+        [
+            ("a/real.exe", b"real"),
+            ("a/firefox.exe", None, "real.exe"),
+            ("a/xul.dll", b"xul"),
+            ("precomplete", b""),
+        ],
+    )
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=noop_async)
+
+    with pytest.raises(SigningScriptError, match=r"not found in archive: \['firefox.exe'\]"):
+        await sign.sign_widevine(context, path, "autograph_widevine", widevine_extra_blessed=["firefox.exe"])
+
+
 # _update_precomplete {{{1
 @pytest.mark.parametrize("num_precomplete,raises", ((1, False), (0, True), (2, True)))
 def test_update_precomplete(context, num_precomplete, raises, mocker):
@@ -1348,6 +1414,42 @@ async def test_sign_omnija(context, mocker, filename, raises, nofiles):
             await sign.sign_omnija(context, filename, fmt)
     else:
         await sign.sign_omnija(context, filename, fmt)
+
+
+@pytest.mark.asyncio
+async def test_sign_omnija_tar_skips_symlinks(context, mocker):
+    """A symlink called omni.ja is repacked as it is: the file it points at is only signed for its own name."""
+    path = _make_tarball_with_symlink(
+        os.path.join(context.config["work_dir"], "target.tar.gz"),
+        [
+            ("a/omni.ja", b"omni"),
+            ("b/omni.ja", None, "../a/omni.ja"),
+            ("c/real.ja", b"real"),
+            ("d/omni.ja", None, "../c/real.ja"),
+        ],
+    )
+    signed = []
+
+    async def fake_sign(context, from_, fmt):
+        with open(from_, "rb") as fh:
+            data = fh.read()
+        signed.append(data)
+        with open(from_, "wb") as fh:
+            fh.write(b"signed " + data)
+
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_sign)
+
+    await sign.sign_omnija(context, path, "autograph_omnija")
+
+    assert signed == [b"omni"]
+    with tarfile.open(path) as t:
+        members = {m.name: (m.type, m.linkname, t.extractfile(m).read() if m.isreg() else None) for m in t}
+    assert members == {
+        "a/omni.ja": (tarfile.REGTYPE, "", b"signed omni"),
+        "b/omni.ja": (tarfile.SYMTYPE, "../a/omni.ja", None),
+        "c/real.ja": (tarfile.REGTYPE, "", b"real"),
+        "d/omni.ja": (tarfile.SYMTYPE, "../c/real.ja", None),
+    }
 
 
 # _get_omnija_signing_files {{{1  -- 621
