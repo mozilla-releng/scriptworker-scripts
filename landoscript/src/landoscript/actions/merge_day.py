@@ -335,12 +335,12 @@ def process_replacements(version, replacements, regex_replacements, orig_content
     for f, from_, to in replacements:
         from_ = fmt.format(from_, **format_options)
         to = fmt.format(to, **format_options)
-        new_contents[f] = replace(f, orig_contents[f], from_, to)
+        new_contents[f] = replace(f, new_contents.get(f, orig_contents[f]), from_, to)
 
     for f, from_, to in regex_replacements:
         from_ = from_.format(**format_options)
         to = fmt.format(to, **format_options)
-        new_contents[f] = replace(f, orig_contents[f], from_, to, use_regex=True)
+        new_contents[f] = replace(f, new_contents.get(f, orig_contents[f]), from_, to, use_regex=True)
 
     return new_contents
 

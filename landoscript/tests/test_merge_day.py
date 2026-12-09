@@ -143,6 +143,45 @@ from .conftest import (
             "FIREFOX_NIGHTLY_137_END",
             id="regex_replacements",
         ),
+        pytest.param(
+            {
+                "end_tag": "FIREFOX_NIGHTLY_{major_version}_END",
+                "to_branch": "main",
+                "to_revision": "abcdef",
+                "replacements": [
+                    [".gecko_rev.yml", "GECKO_HEAD_REPOSITORY: central", "GECKO_HEAD_REPOSITORY: beta"],
+                    [".gecko_rev.yml", "GECKO_BASE_REPOSITORY: central", "GECKO_BASE_REPOSITORY: beta"],
+                ],
+                "regex_replacements": [
+                    [".gecko_rev.yml", r"(?m)^GECKO_HEAD_REF: [a-z]+$", "GECKO_HEAD_REF: beta"],
+                    [".gecko_rev.yml", r"(?m)^GECKO_BASE_REF: [a-z]+$", "GECKO_BASE_REF: beta"],
+                ],
+                "merge_old_head": False,
+                "fetch_version_from": "browser/config/version.txt",
+            },
+            False,
+            {"browser/config/version.txt": "137.0a1"},
+            {},
+            {
+                ".gecko_rev.yml": (
+                    "GECKO_HEAD_REPOSITORY: central\n"
+                    "GECKO_BASE_REPOSITORY: central\n"
+                    "GECKO_HEAD_REF: main\n"
+                    "GECKO_BASE_REF: main\n"
+                ),
+            },
+            {
+                ".gecko_rev.yml": (
+                    "GECKO_HEAD_REPOSITORY: beta\n"
+                    "GECKO_BASE_REPOSITORY: beta\n"
+                    "GECKO_HEAD_REF: beta\n"
+                    "GECKO_BASE_REF: beta\n"
+                ),
+            },
+            ["tag", "create-commit"],
+            "FIREFOX_NIGHTLY_137_END",
+            id="multiple_replacements_same_file",
+        ),
     ),
 )
 async def test_success_bump_main(
