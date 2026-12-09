@@ -16,6 +16,7 @@ from scriptworker.exceptions import TaskVerificationError
 from scriptworker.utils import get_single_item_from_sequence
 
 from signingscript.sign import (
+    _WIDEVINE_OPTIONALLY_BLESSED_FILENAMES,
     apple_notarize,
     apple_notarize_geckodriver,
     apple_notarize_openh264_plugin,
@@ -230,7 +231,8 @@ def build_filelist_dict(context):
 
     Raises:
         TaskVerificationError: if the files don't exist on disk or
-                               if authenticode_comment is used without authenticode or on a non .msi
+                               if authenticode_comment is used without authenticode or on a non .msi or
+                               if widevine_extra_blessed is used without widevine or with disallowed files
 
     Returns:
         dict of dicts: the dictionary of relative `path` to a dictionary with
@@ -247,6 +249,15 @@ def build_filelist_dict(context):
         if authenticode_comment and not any(path.endswith(".msi") for path in artifact_dict["paths"]):
             # Don't have to think about .zip and such unpacking for the comment
             raise TaskVerificationError("There is no support for authenticode_comment outside of msi's at this time")
+
+        widevine_extra_blessed = artifact_dict.get("widevine_extra_blessed")
+        if widevine_extra_blessed:
+            if not any("widevine" in fmt for fmt in artifact_dict["formats"]):
+                raise TaskVerificationError("Cannot use widevine_extra_blessed without a widevine format")
+            if disallowed := set(widevine_extra_blessed) - set(_WIDEVINE_OPTIONALLY_BLESSED_FILENAMES):
+                raise TaskVerificationError(
+                    f"widevine_extra_blessed contains disallowed files {sorted(disallowed)}; allowed: {list(_WIDEVINE_OPTIONALLY_BLESSED_FILENAMES)}"
+                )
         for path in artifact_dict["paths"]:
             full_path = os.path.join(context.config["work_dir"], "cot", artifact_dict["taskId"], path)
             if not os.path.exists(full_path):
@@ -254,6 +265,8 @@ def build_filelist_dict(context):
             filelist_dict[path] = {"full_path": full_path, "formats": _sort_formats(artifact_dict["formats"])}
             if authenticode_comment:
                 filelist_dict[path]["comment"] = authenticode_comment
+            if widevine_extra_blessed:
+                filelist_dict[path]["widevine_extra_blessed"] = widevine_extra_blessed
 
     if messages:
         raise TaskVerificationError(messages)
