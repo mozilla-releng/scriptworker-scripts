@@ -392,7 +392,7 @@ async def sign_omnija_zip(context, orig_path, fmt):
     """Sign the internals of a zipfile with the omnija key for all omni.ja files.
 
     Extract the files to sign, then sign them with autograph, recreating the omni.ja
-    from the original to preserve performance tweeks but adding signing info.
+    from the original to preserve performance tweaks but adding signing info.
     Then rewrite the zipfile with the signed files.
 
     Only the files to sign are written to disk; everything else is copied
@@ -432,7 +432,7 @@ async def sign_omnija_tar(context, orig_path, fmt):
     """Sign the internals of a tarfile with the omnija key for all omni.ja files.
 
     Extract the files to sign, then sign them with autograph, recreating the omni.ja
-    from the original to preserve performance tweeks but adding signing info.
+    from the original to preserve performance tweaks but adding signing info.
     Then rewrite the tarball with the signed files.
 
     Only the files to sign are written to disk; everything else is copied
