@@ -5,8 +5,11 @@ import hashlib
 import json
 import logging
 import os
+import resource
+import time
 from asyncio.subprocess import PIPE, STDOUT
 from dataclasses import dataclass
+from functools import wraps
 from shutil import copyfile
 
 from signingscript.exceptions import FailedSubprocess, SigningScriptError, SigningServerError
@@ -249,3 +252,40 @@ def split_autograph_format(format_):
         return format_.split(":", 1)
     else:
         return format_, None
+
+
+def get_rss():
+    """Return the maximum resident set size for this process."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+
+def time_async_function(f):
+    """Time an async function."""
+
+    @wraps(f)
+    async def wrapped(*args, **kwargs):
+        start = time.time()
+        start_rss = get_rss()
+        try:
+            return await f(*args, **kwargs)
+        finally:
+            rss = get_rss()
+            log.debug("%s took %.2fs; RSS:%s (%+d)", f.__name__, time.time() - start, rss, rss - start_rss)
+
+    return wrapped
+
+
+def time_function(f):
+    """Time a sync function."""
+
+    @wraps(f)
+    def wrapped(*args, **kwargs):
+        start = time.time()
+        start_rss = get_rss()
+        try:
+            return f(*args, **kwargs)
+        finally:
+            rss = get_rss()
+            log.debug("%s took %.2fs; RSS:%s (%+d)", f.__name__, time.time() - start, rss, rss - start_rss)
+
+    return wrapped

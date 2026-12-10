@@ -1,6 +1,9 @@
 import os
+import tarfile
 import tempfile
+import zipfile
 from contextlib import contextmanager
+from io import BytesIO
 
 import pytest
 from scriptworker.context import Context
@@ -88,3 +91,25 @@ def skip_when_no_autograph_server(function):
     return pytest.mark.skipif(not strtobool(os.environ.get("AUTOGRAPH_INTEGRATION", "false")), reason="Tests requiring an Autograph server are skipped")(
         function
     )
+
+
+def make_zipfile(path, names, contents=b"hello"):
+    """Write a zipfile at `path` containing a member for each name in `names`."""
+    with zipfile.ZipFile(path, mode="w") as z:
+        for name in names:
+            z.writestr(name, b"" if name.endswith("/") else contents)
+    return path
+
+
+def make_tarfile(path, names, contents=b"hello"):
+    """Write a gzipped tarball at `path` containing a member for each name in `names`."""
+    with tarfile.open(path, mode="w:gz") as t:
+        for name in names:
+            info = tarfile.TarInfo(name=name)
+            if name.endswith("/"):
+                info.type = tarfile.DIRTYPE
+                t.addfile(info)
+            else:
+                info.size = len(contents)
+                t.addfile(info, BytesIO(contents))
+    return path
