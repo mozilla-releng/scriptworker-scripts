@@ -5,8 +5,10 @@ import lzma
 import os
 import shutil
 import tarfile
+import tempfile
 import time
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
 
@@ -67,6 +69,10 @@ def _validate_tar_members(members):
     Raises:
         SigningScriptError: if any member fails these checks.
 
+    Returns:
+        dict: maps the path of each symlink to the path it finally resolves
+            to inside the archive. Paths are tuples of path components.
+
     """
 
     def split(path):
@@ -108,11 +114,14 @@ def _validate_tar_members(members):
                 resolved = resolve(resolved[:-1] + split(target), followed)
         return resolved
 
+    resolved = {}
     for key, target in symlinks.items():
         if not split(target):
             raise SigningScriptError("Archive symlink {} has an empty target".format("/".join(key)))
-        if not resolve(key, [0]):
+        resolved[key] = resolve(key, [0])
+        if not resolved[key]:
             raise SigningScriptError("Archive symlink {} points at the top of the archive".format("/".join(key)))
+    return resolved
 
 
 # _relpath_in_dir {{{1
@@ -249,12 +258,15 @@ def _owner_filter(tarinfo_obj):
     return tarinfo_obj
 
 
+# xz tarballs are written with max compression
+_XZ_FILTERS = [
+    {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME},
+]
+
+
 def _create_xz_tarfile(to, files, rel_dir):
     """Creates an xz tarball with max compression"""
-    filters = [
-        {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME},
-    ]
-    with lzma.open(to, "wb", filters=filters) as dest, tarfile.open(mode="w|", fileobj=dest) as tf:
+    with lzma.open(to, "wb", filters=_XZ_FILTERS) as dest, tarfile.open(mode="w|", fileobj=dest) as tf:
         for f in files:
             relpath = _relpath_in_dir(f, rel_dir)
             tf.add(f, arcname=relpath, filter=_owner_filter)
@@ -312,11 +324,15 @@ class ArchiveListing:
     """The validated members of an archive, identified by their index in it.
 
     Attributes:
-        members (list): the `zipfile.ZipInfo` for every member
+        members (list): the `zipfile.ZipInfo` or `tarfile.TarInfo` for every
+            member
         names (dict): index -> normalized name, for every member
+        files (dict): index -> normalized name, for the members that are
+            repacked as files: zipfile members that aren't directories, and
+            tarball regular files and symlinks to regular files
         regular (dict): index -> normalized name, for the members that are
-            regular files: zipfile members that aren't directories. Only these
-            are signed.
+            regular files: zipfile members that aren't directories, and
+            tarball regular files. Only these are signed.
         non_dir_names (set): the normalized names of the members that aren't
             directories
         indexes (dict): normalized name -> index, for the members in `regular`
@@ -325,6 +341,7 @@ class ArchiveListing:
 
     members: list
     names: dict
+    files: dict
     regular: dict
     non_dir_names: set
     indexes: dict = field(init=False, repr=False)
@@ -399,6 +416,7 @@ def _get_zipfile_listing(from_):
     return ArchiveListing(
         members=infos,
         names=names,
+        files=files,
         regular=files,
         non_dir_names=non_dir_names,
     )
@@ -490,6 +508,188 @@ def _repack_zipfile(from_, listing, tmp_dir, replacements=None, additions=None):
                         shutil.copyfileobj(src, dst, 1024 * 8)
                 for new_name, path in additions.get(index, ()):
                     out.write(path, arcname=new_name)
+    except Exception as e:
+        raise SigningScriptError(e)
+    _replace_file(to, from_)
+
+
+# _get_tarfile_listing {{{1
+@time_function
+def _get_tarfile_listing(from_, compression):
+    """Return the validated members of a tarball.
+
+    Args:
+        from_ (str): the path of the tarball
+        compression (str): the tarball compression format
+
+    Raises:
+        SigningScriptError: if the tarball can't be read, or if any member
+            fails validation.
+
+    Returns:
+        ArchiveListing: the tarball members
+
+    """
+    try:
+        with tarfile.open(from_, mode="r|{}".format(compression)) as t:
+            members = t.getmembers()
+    except Exception as e:
+        raise SigningScriptError(e)
+    _validate_archive_member_names([member.name for member in members])
+    resolved = _validate_tar_members(members)
+    names = {index: _normalize_member_name(member.name) for index, member in enumerate(members)}
+    keys = {index: tuple(name.split("/")) for index, name in names.items()}
+    regular = {index: names[index] for index, member in enumerate(members) if member.isreg()}
+    regular_keys = {keys[index] for index in regular}
+    files = {index: name for index, name in names.items() if index in regular or (members[index].issym() and resolved[keys[index]] in regular_keys)}
+    return ArchiveListing(
+        members=members,
+        names=names,
+        files=files,
+        regular=regular,
+        non_dir_names={name for index, name in names.items() if not members[index].isdir()},
+    )
+
+
+# _extract_tarfile_members {{{1
+@time_function
+def _extract_tarfile_members(from_, compression, to_extract, in_memory=()):
+    """Write some regular file members of a tarball to new files, and read others.
+
+    Args:
+        from_ (str): the path of the tarball
+        compression (str): the tarball compression format
+        to_extract (dict): index -> path to write that member to
+        in_memory (iterable, optional): the indexes of members to read
+
+    Returns:
+        dict: index -> contents, for the members in `in_memory`
+
+    """
+    contents = {}
+    try:
+        with tarfile.open(from_, mode="r|{}".format(compression)) as t:
+            for index, member in enumerate(t):
+                if index in to_extract:
+                    with t.extractfile(member) as src, open(to_extract[index], "xb") as dst:
+                        shutil.copyfileobj(src, dst)
+                elif index in in_memory:
+                    with t.extractfile(member) as src:
+                        contents[index] = src.read()
+    except Exception as e:
+        raise SigningScriptError(e)
+    return contents
+
+
+# _repacked_tarinfo {{{1
+def _repacked_tarinfo(member, name, filter_dir):
+    """Return the header for `member` in a repacked tarball.
+
+    `member` goes through the `data` filter and its owner is reset with
+    `_owner_filter`. Symlinks get mode 0o777 and the current time; files keep
+    their filtered mode and their mtime.
+
+    Args:
+        member (tarfile.TarInfo): a regular file or symlink member
+        name (str): the normalized member name
+        filter_dir (str): an empty directory, to check `member` against
+
+    Returns:
+        tarfile.TarInfo: the new header
+
+    """
+    member = tarfile.data_filter(member, filter_dir)
+    tarinfo = tarfile.TarInfo(name)
+    if member.issym():
+        # Symlinks get default permissions and the current time
+        tarinfo.type = tarfile.SYMTYPE
+        tarinfo.linkname = member.linkname
+        tarinfo.mode = 0o777
+        tarinfo.mtime = time.time()
+    else:
+        # Files keep their filtered mode, and their mtime as a float, which
+        # also records it in a pax header.
+        tarinfo.type = tarfile.REGTYPE
+        tarinfo.mode = member.mode
+        tarinfo.size = member.size
+        tarinfo.mtime = float(member.mtime)
+    return _owner_filter(tarinfo)
+
+
+# _open_tarfile_for_writing {{{1
+@contextmanager
+def _open_tarfile_for_writing(name, compression, fileobj):
+    """Open a new tarball writing to `fileobj`, compressed like `_create_tarfile` does.
+
+    `name` is the file name recorded in gzip headers.
+    """
+    if compression == "xz":
+        with lzma.open(fileobj, "wb", filters=_XZ_FILTERS) as dest, tarfile.open(mode="w|", fileobj=dest) as t:
+            yield t
+    else:
+        with tarfile.open(name=name, mode="w:{}".format(compression), fileobj=fileobj) as t:
+            yield t
+
+
+# _repack_tarfile {{{1
+@time_function
+def _repack_tarfile(from_, compression, listing, tmp_dir, replacements=None, additions=None):
+    """Rewrite tarball `from_`, replacing and adding some members.
+
+    Only regular files and symlinks to regular files are written: directories
+    and other symlinks are dropped. Names are normalized, modes go through the
+    `data` filter and owners are reset.
+
+    Args:
+        from_ (str): the path of the tarball
+        compression (str): the tarball compression format
+        listing (ArchiveListing): the tarball members. Only the members in
+            `listing.files` are written.
+        tmp_dir (str): a temporary directory to work in
+        replacements (dict, optional): index -> new contents for that regular
+            file member, as bytes or as the path of a file
+        additions (dict, optional): index -> list of (name, path) for the new
+            files to add right after that member
+
+    Raises:
+        SigningScriptError: on failure
+
+    """
+    replacements = replacements or {}
+    additions = additions or {}
+    filter_dir = tempfile.mkdtemp(prefix="filter", dir=tmp_dir)
+    to = os.path.join(tmp_dir, "repacked")
+    log.info("Rewriting tarfile {}...".format(from_))
+    try:
+        with (
+            open(to, "xb") as fileobj,
+            _open_tarfile_for_writing(from_, compression, fileobj) as out,
+            tarfile.open(from_, mode="r|{}".format(compression)) as t,
+        ):
+            for index, member in enumerate(t):
+                if index not in listing.files:
+                    continue
+                tarinfo = _repacked_tarinfo(member, listing.files[index], filter_dir)
+                contents = replacements.get(index)
+                if isinstance(contents, str):
+                    stat = os.stat(contents)
+                    tarinfo.size = stat.st_size
+                    tarinfo.mtime = stat.st_mtime
+                    with open(contents, "rb") as fh:
+                        out.addfile(tarinfo, fh)
+                elif contents is not None:
+                    tarinfo.size = len(contents)
+                    tarinfo.mtime = time.time()
+                    out.addfile(tarinfo, BytesIO(contents))
+                elif member.isreg():
+                    with t.extractfile(member) as fh:
+                        out.addfile(tarinfo, fh)
+                else:
+                    out.addfile(tarinfo)
+                for new_name, path in additions.get(index, ()):
+                    tarinfo = _owner_filter(out.gettarinfo(path, arcname=new_name))
+                    with open(path, "rb") as fh:
+                        out.addfile(tarinfo, fh)
     except Exception as e:
         raise SigningScriptError(e)
     _replace_file(to, from_)

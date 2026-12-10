@@ -23,7 +23,7 @@ import mohawk
 import winsign.sign
 from mardor.reader import MarReader
 from mardor.writer import add_signature_block
-from scriptworker.utils import get_single_item_from_sequence, makedirs, raise_future_exceptions, retry_async, rm
+from scriptworker.utils import get_single_item_from_sequence, raise_future_exceptions, retry_async, rm
 from winsign.crypto import load_pem_certs
 
 from signingscript import task, utils
@@ -31,11 +31,15 @@ from signingscript.archive import (
     _create_tarfile,
     _create_zipfile,
     _extract_tarfile,
+    _extract_tarfile_members,
     _extract_zipfile,
     _extract_zipfile_members,
+    _get_tarfile_compression,
     _get_tarfile_files,
+    _get_tarfile_listing,
     _get_zipfile_files,
     _get_zipfile_listing,
+    _repack_tarfile,
     _repack_zipfile,
 )
 from signingscript.exceptions import SigningScriptError
@@ -301,13 +305,15 @@ async def sign_widevine_zip(context, orig_path, fmt, extra_blessed=None):
 async def sign_widevine_tar(context, orig_path, fmt, extra_blessed=None):
     """Sign the internals of a tarfile with the widevine key.
 
-    Extract the entire tarball, but only sign a handful of files (see
-    `_WIDEVINE_BLESSED_FILENAMES` and `_WIDEVINE_UNBLESSED_FILENAMES).
+    Only sign a handful of files (see `_WIDEVINE_BLESSED_FILENAMES` and
+    `_WIDEVINE_UNBLESSED_FILENAMES).
     The blessed files should be signed with the `widevine_blessed` format.
-    Then recreate the tarball.
+    Then rewrite the tarball, adding each sigfile right after the file it
+    signs and updating `precomplete`.
 
-    Ideally we would be able to append the sigfiles to the original tarball,
-    but that's not possible with compressed tarballs.
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original tarball. See `_repack_tarfile` for what the
+    new tarball contains.
 
     Args:
         context (Context): the signing context
@@ -320,37 +326,39 @@ async def sign_widevine_tar(context, orig_path, fmt, extra_blessed=None):
 
     """
     _, compression = os.path.splitext(orig_path)
+    compression = _get_tarfile_compression(compression)
     # This will get cleaned up when we nuke `work_dir`. Clean up at that point
     # rather than immediately after `sign_widevine`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="wvtar", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_tarfile_files(orig_path, compression)
-    files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+    listing = _get_tarfile_listing(orig_path, compression)
+    # Only regular files are signed: symlinks are repacked as they are
+    files_to_sign = _get_widevine_signing_files(list(listing.regular.values()), extra_blessed)
     log.debug("Widevine files to sign: %s", files_to_sign)
     if files_to_sign:
-        # Extract all files so we can create `precomplete` with the full
-        # file list
-        all_files = await _extract_tarfile(context, orig_path, compression, tmp_dir=tmp_dir)
-        files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+        precomplete_index = _get_precomplete_member(orig_path, listing)
+        to_extract = {}
+        additions = {}
+        for name in files_to_sign:
+            index = listing.indexes[name]
+            # Move the sig location on mac. This should be noop on linux.
+            sig_name = _get_mac_sigpath(name)
+            listing.check_new_name(sig_name)
+            log.debug("Adding %s to the sigfile paths...", sig_name)
+            to_extract[index] = os.path.join(tmp_dir, f"member{index}")
+            additions[index] = [(sig_name, f"{to_extract[index]}.sig")]
+        contents = _extract_tarfile_members(orig_path, compression, to_extract, in_memory={precomplete_index})
         tasks = []
         # Sign the appropriate inner files
-        for from_, blessed in files_to_sign.items():
-            # Only sign regular files
-            if os.path.islink(from_) or not os.path.isfile(from_):
-                continue
-            # Move the sig location on mac. This should be noop on linux.
-            to = _get_mac_sigpath(from_)
-            log.debug("Adding %s to the sigfile paths...", to)
-            makedirs(os.path.dirname(to))
-            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, from_, blessed, fmt, to=to)))
-            all_files.append(to)
+        for name, blessed in files_to_sign.items():
+            index = listing.indexes[name]
+            to = additions[index][0][1]
+            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, to_extract[index], blessed, fmt, to=to)))
         await raise_future_exceptions(tasks)
-        remove_extra_files(tmp_dir, all_files)
         # Update the `precomplete` file, which is used for cleanup before
         # applying a complete mar.
-        _update_precomplete(context, tmp_dir)
-        await _create_tarfile(context, orig_path, all_files, compression, tmp_dir=tmp_dir)
+        precomplete = _update_precomplete_contents(context, contents[precomplete_index])
+        _repack_tarfile(orig_path, compression, listing, tmp_dir, replacements={precomplete_index: precomplete}, additions=additions)
     return orig_path
 
 
