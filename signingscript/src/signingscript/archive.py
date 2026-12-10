@@ -3,14 +3,18 @@
 import logging
 import lzma
 import os
+import shutil
 import tarfile
+import time
 import zipfile
+from dataclasses import dataclass, field
+from io import BytesIO
 
 from scriptworker.utils import rm
 
 from signingscript import utils
 from signingscript.exceptions import SigningScriptError
-from signingscript.utils import time_async_function
+from signingscript.utils import time_async_function, time_function
 
 log = logging.getLogger(__name__)
 
@@ -275,3 +279,217 @@ async def _create_tarfile(context, to, files, compression, tmp_dir=None):
         return to
     except Exception as e:
         raise SigningScriptError(e)
+
+
+# streamed archive rewriting {{{1
+#
+# The signing flows below rewrite an archive by streaming its members from the
+# original archive into a new one, only writing the members to sign to disk.
+# Those are written to temporary files named after the member's index in the
+# archive, never after the member's name.
+
+
+# _normalize_member_name {{{1
+def _normalize_member_name(name):
+    """Return the normalized name of an archive member.
+
+    Member names must already have passed `_validate_archive_member_names`, so
+    this only drops `.` components and trailing separators.
+
+    Args:
+        name (str): the archive member name
+
+    Returns:
+        str: the normalized name, or "." for the top directory
+
+    """
+    return "/".join(part for part in name.split("/") if part not in ("", ".")) or "."
+
+
+# ArchiveListing {{{1
+@dataclass
+class ArchiveListing:
+    """The validated members of an archive, identified by their index in it.
+
+    Attributes:
+        members (list): the `zipfile.ZipInfo` for every member
+        names (dict): index -> normalized name, for every member
+        regular (dict): index -> normalized name, for the members that are
+            regular files: zipfile members that aren't directories. Only these
+            are signed.
+        non_dir_names (set): the normalized names of the members that aren't
+            directories
+        indexes (dict): normalized name -> index, for the members in `regular`
+
+    """
+
+    members: list
+    names: dict
+    regular: dict
+    non_dir_names: set
+    indexes: dict = field(init=False, repr=False)
+    _all_names: set = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.indexes = {name: index for index, name in self.regular.items()}
+        self._all_names = set(self.names.values())
+
+    def check_new_name(self, name):
+        """Refuse to add a member called `name` if it clashes with an existing member.
+
+        Args:
+            name (str): the normalized name of the new member
+
+        Raises:
+            SigningScriptError: if `name` already exists, or would be inside a
+                member that isn't a directory.
+
+        """
+        parts = name.split("/")
+        if name in self._all_names or any("/".join(parts[:i]) in self.non_dir_names for i in range(1, len(parts))):
+            raise SigningScriptError("Can't add {}: it clashes with an existing archive member".format(name))
+
+
+# _replace_file {{{1
+def _replace_file(new_path, orig_path):
+    """Replace `orig_path` with `new_path`, keeping the permissions of `orig_path`."""
+    shutil.copymode(orig_path, new_path)
+    shutil.move(new_path, orig_path)
+
+
+# _get_zipfile_listing {{{1
+@time_function
+def _get_zipfile_listing(from_):
+    """Return the validated members of a zipfile.
+
+    Args:
+        from_ (str): the path of the zipfile
+
+    Raises:
+        SigningScriptError: if the zipfile can't be read, if a member name
+            isn't a plain relative path, if two members have the same name, or
+            if a member is inside a file.
+
+    Returns:
+        ArchiveListing: the zipfile members
+
+    """
+    try:
+        with zipfile.ZipFile(from_, mode="r") as z:
+            infos = z.infolist()
+    except Exception as e:
+        raise SigningScriptError(e)
+    _validate_archive_member_names([info.filename for info in infos])
+    names = {}
+    seen = set()
+    for index, info in enumerate(infos):
+        name = _normalize_member_name(info.filename)
+        if name == "." and not info.is_dir():
+            raise SigningScriptError("Unsupported archive member: {}".format(info.filename))
+        if name in seen:
+            raise SigningScriptError("Duplicate archive member: {}".format(info.filename))
+        seen.add(name)
+        names[index] = name
+    files = {index: name for index, name in names.items() if not infos[index].is_dir()}
+    non_dir_names = set(files.values())
+    for name in names.values():
+        parts = name.split("/")
+        if any("/".join(parts[:i]) in non_dir_names for i in range(1, len(parts))):
+            raise SigningScriptError("Archive member inside a file: {}".format(name))
+    return ArchiveListing(
+        members=infos,
+        names=names,
+        regular=files,
+        non_dir_names=non_dir_names,
+    )
+
+
+# _extract_zipfile_members {{{1
+@time_function
+def _extract_zipfile_members(from_, listing, to_extract, in_memory=()):
+    """Write some zipfile members to new files, and read others.
+
+    Args:
+        from_ (str): the path of the zipfile
+        listing (ArchiveListing): the zipfile members
+        to_extract (dict): index -> path to write that member to
+        in_memory (iterable, optional): the indexes of members to read
+
+    Returns:
+        dict: index -> contents, for the members in `in_memory`
+
+    """
+    contents = {}
+    try:
+        with zipfile.ZipFile(from_, mode="r") as z:
+            for index, path in to_extract.items():
+                with z.open(listing.members[index]) as src, open(path, "xb") as dst:
+                    shutil.copyfileobj(src, dst)
+            for index in in_memory:
+                contents[index] = z.read(listing.members[index])
+    except Exception as e:
+        raise SigningScriptError(e)
+    return contents
+
+
+# _repack_zipfile {{{1
+@time_function
+def _repack_zipfile(from_, listing, tmp_dir, replacements=None, additions=None):
+    """Rewrite zipfile `from_`, replacing and adding some members.
+
+    Entries keep their order and normalized names, files are deflated, and
+    every entry gets the time it is written and the permissions of a newly
+    created file or directory.
+
+    Args:
+        from_ (str): the path of the zipfile
+        listing (ArchiveListing): the zipfile members
+        tmp_dir (str): a temporary directory to work in
+        replacements (dict, optional): index -> new contents for that member,
+            as bytes or as the path of a file
+        additions (dict, optional): index -> list of (name, path) for the new
+            files to add right after that member
+
+    Raises:
+        SigningScriptError: on failure
+
+    """
+    replacements = replacements or {}
+    additions = additions or {}
+    # Give entries the permissions of a newly created file or directory
+    probe = os.path.join(tmp_dir, "probe")
+    os.mkdir(probe)
+    open(os.path.join(probe, "file"), "xb").close()
+    file_attr = (os.stat(os.path.join(probe, "file")).st_mode & 0xFFFF) << 16
+    dir_attr = ((os.stat(probe).st_mode & 0xFFFF) << 16) | 0x10
+    to = os.path.join(tmp_dir, "repacked")
+    log.info("Rewriting zipfile {}...".format(from_))
+    try:
+        with zipfile.ZipFile(from_, mode="r") as z, zipfile.ZipFile(to, mode="x", compression=zipfile.ZIP_DEFLATED) as out:
+            for index, info in enumerate(listing.members):
+                name = listing.names[index]
+                contents = replacements.get(index)
+                if info.is_dir():
+                    zinfo = zipfile.ZipInfo(name + "/", time.localtime()[:6])
+                    zinfo.external_attr = dir_attr
+                    zinfo.file_size = zinfo.compress_size = zinfo.CRC = 0
+                    out.mkdir(zinfo)
+                elif isinstance(contents, str):
+                    out.write(contents, arcname=name)
+                else:
+                    zinfo = zipfile.ZipInfo(name, time.localtime()[:6])
+                    zinfo.external_attr = file_attr
+                    zinfo.compress_type = zipfile.ZIP_DEFLATED
+                    if contents is None:
+                        zinfo.file_size = info.file_size
+                        src = z.open(info)
+                    else:
+                        zinfo.file_size = len(contents)
+                        src = BytesIO(contents)
+                    with src, out.open(zinfo, mode="w") as dst:
+                        shutil.copyfileobj(src, dst, 1024 * 8)
+                for new_name, path in additions.get(index, ()):
+                    out.write(path, arcname=new_name)
+    except Exception as e:
+        raise SigningScriptError(e)
+    _replace_file(to, from_)

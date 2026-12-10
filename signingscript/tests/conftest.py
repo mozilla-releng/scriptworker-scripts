@@ -93,6 +93,34 @@ def skip_when_no_autograph_server(function):
     )
 
 
+ARCHIVE_MTIME = 1700000000
+
+
+def make_test_tarfile(path, entries):
+    """Write a tarball at `path`, compressed according to its extension.
+
+    `entries` is a list of (name, kind, contents or link target, mode).
+    """
+    compression = path.rsplit(".", 1)[1]
+    with tarfile.open(path, mode=f"w:{compression}", format=tarfile.GNU_FORMAT) as t:
+        for name, kind, data, mode in entries:
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            info.mtime = ARCHIVE_MTIME
+            info.uid, info.gid, info.uname, info.gname = 1000, 1001, "user", "group"
+            if kind == "dir":
+                info.type = tarfile.DIRTYPE
+                t.addfile(info)
+            elif kind in ("symlink", "hardlink"):
+                info.type = tarfile.SYMTYPE if kind == "symlink" else tarfile.LNKTYPE
+                info.linkname = data
+                t.addfile(info)
+            else:
+                info.size = len(data)
+                t.addfile(info, BytesIO(data))
+    return path
+
+
 def make_zipfile(path, names, contents=b"hello"):
     """Write a zipfile at `path` containing a member for each name in `names`."""
     with zipfile.ZipFile(path, mode="w") as z:

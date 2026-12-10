@@ -32,8 +32,11 @@ from signingscript.archive import (
     _create_zipfile,
     _extract_tarfile,
     _extract_zipfile,
+    _extract_zipfile_members,
     _get_tarfile_files,
     _get_zipfile_files,
+    _get_zipfile_listing,
+    _repack_zipfile,
 )
 from signingscript.exceptions import SigningScriptError
 from signingscript.rcodesign import RCodesignError, rcodesign_notarize, rcodesign_notary_wait, rcodesign_staple
@@ -242,10 +245,14 @@ async def sign_widevine(context, orig_path, fmt, *, widevine_extra_blessed=None,
 async def sign_widevine_zip(context, orig_path, fmt, extra_blessed=None):
     """Sign the internals of a zipfile with the widevine key.
 
-    Extract the files to sign (see `_WIDEVINE_BLESSED_FILENAMES` and
+    Sign a handful of files (see `_WIDEVINE_BLESSED_FILENAMES` and
     `_WIDEVINE_UNBLESSED_FILENAMES), skipping already-signed files.
     The blessed files should be signed with the `widevine_blessed` format.
-    Then append the sigfiles to the zipfile.
+    Then rewrite the zipfile, adding each sigfile right after the file it
+    signs and updating `precomplete`.
+
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original zipfile.
 
     Args:
         context (Context): the signing context
@@ -261,27 +268,31 @@ async def sign_widevine_zip(context, orig_path, fmt, extra_blessed=None):
     # rather than immediately after `sign_widevine`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="wvzip", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_zipfile_files(orig_path)
-    files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+    listing = _get_zipfile_listing(orig_path)
+    files_to_sign = _get_widevine_signing_files(list(listing.regular.values()), extra_blessed)
     log.debug("Widevine files to sign: %s", files_to_sign)
     if files_to_sign:
-        # Extract all files so we can create `precomplete` with the full
-        # file list
-        all_files = await _extract_zipfile(context, orig_path, tmp_dir=tmp_dir)
-        files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+        precomplete_index = _get_precomplete_member(orig_path, listing)
+        to_extract = {}
+        additions = {}
+        for name in files_to_sign:
+            index = listing.indexes[name]
+            sig_name = f"{name}.sig"
+            listing.check_new_name(sig_name)
+            to_extract[index] = os.path.join(tmp_dir, f"member{index}")
+            additions[index] = [(sig_name, f"{to_extract[index]}.sig")]
+        contents = _extract_zipfile_members(orig_path, listing, to_extract, in_memory={precomplete_index})
         tasks = []
         # Sign the appropriate inner files
-        for from_, blessed in files_to_sign.items():
-            to = f"{from_}.sig"
-            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, from_, blessed, fmt, to=to)))
-            all_files.append(to)
+        for name, blessed in files_to_sign.items():
+            index = listing.indexes[name]
+            to = additions[index][0][1]
+            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, to_extract[index], blessed, fmt, to=to)))
         await raise_future_exceptions(tasks)
-        remove_extra_files(tmp_dir, all_files)
         # Update the `precomplete` file, which is used for cleanup before
         # applying a complete mar.
-        _update_precomplete(context, tmp_dir)
-        await _create_zipfile(context, orig_path, all_files, mode="w", tmp_dir=tmp_dir)
+        precomplete = _update_precomplete_contents(context, contents[precomplete_index])
+        _repack_zipfile(orig_path, listing, tmp_dir, replacements={precomplete_index: precomplete}, additions=additions)
     return orig_path
 
 
@@ -680,6 +691,41 @@ def remove_extra_files(top_dir, file_list):
             log.warning("Extra file to clean up: {}".format(f))
             rm(f)
     return extra_files
+
+
+# _get_precomplete_member {{{1
+def _get_precomplete_member(archive, listing):
+    """Return the index of the only `precomplete` file in an archive.
+
+    Members inside hidden directories are ignored.
+
+    Args:
+        archive (str): the path of the archive, for error messages
+        listing (ArchiveListing): the archive members
+
+    Raises:
+        SigningScriptError: if there isn't exactly one `precomplete` member, or
+            if it isn't a regular file.
+
+    Returns:
+        int: the index of the `precomplete` member
+
+    """
+    found = []
+    for index, name in listing.names.items():
+        parts = name.split("/")
+        if parts[-1] == "precomplete" and not any(part.startswith(".") for part in parts[:-1]):
+            found.append(index)
+    index = get_single_item_from_sequence(
+        found,
+        condition=lambda _: True,
+        ErrorClass=SigningScriptError,
+        no_item_error_message='No `precomplete` file found in "{}"'.format(archive),
+        too_many_item_error_message='More than one `precomplete` file in "{}"'.format(archive),
+    )
+    if index not in listing.regular:
+        raise SigningScriptError('`precomplete` in "{}" is not a regular file'.format(archive))
+    return index
 
 
 def _encode_single_file(fp, signing_req):
