@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from io import BytesIO
+from io import BytesIO, TextIOWrapper
 
 import mohawk
 import winsign.sign
@@ -581,10 +581,38 @@ def _parse_precomplete_remove(line):
 # _update_precomplete {{{1
 def _update_precomplete(context, tmp_dir):
     """Add `remove` instructions to `precomplete` for the widevine sig files."""
-    log.info("Updating `precomplete` file...")
     precomplete = _ensure_one_precomplete(tmp_dir)
-    with open(precomplete, "r") as fh:
-        before = fh.readlines()
+    with open(precomplete, "rb") as fh:
+        contents = fh.read()
+    contents = _update_precomplete_contents(context, contents)
+    with open(precomplete, "wb") as fh:
+        fh.write(contents)
+
+
+# _update_precomplete_contents {{{1
+def _read_text_lines(contents):
+    """Return the lines of `contents`, decoded like a file opened in text mode."""
+    return TextIOWrapper(BytesIO(contents)).readlines()
+
+
+def _update_precomplete_contents(context, contents):
+    """Add `remove` instructions for the widevine sig files to a `precomplete` file.
+
+    The diff is published as `public/logs/precomplete.diff`.
+
+    `contents` is decoded and encoded the way `open()` does in text mode, with
+    the default encoding and newline translation.
+
+    Args:
+        context (Context): the signing context
+        contents (bytes): the contents of the `precomplete` file
+
+    Returns:
+        bytes: the new contents of the `precomplete` file
+
+    """
+    log.info("Updating `precomplete` file...")
+    before = _read_text_lines(contents)
 
     remove_paths = []
     for line in before:
@@ -594,26 +622,30 @@ def _update_precomplete(context, tmp_dir):
     files_to_sign = _get_widevine_signing_files(remove_paths)
 
     emitted = set()
-    with open(precomplete, "w") as fh:
-        for line in before:
-            fh.write(line)
-            path = _parse_precomplete_remove(line)
-            if path is None or path not in files_to_sign:
-                continue
-            sigfile = _get_mac_sigpath(path)
-            if sigfile in emitted:
-                continue
-            emitted.add(sigfile)
-            fh.write('remove "{}"\n'.format(sigfile))
+    buf = BytesIO()
+    fh = TextIOWrapper(buf)
+    for line in before:
+        fh.write(line)
+        path = _parse_precomplete_remove(line)
+        if path is None or path not in files_to_sign:
+            continue
+        sigfile = _get_mac_sigpath(path)
+        if sigfile in emitted:
+            continue
+        emitted.add(sigfile)
+        fh.write('remove "{}"\n'.format(sigfile))
+    fh.flush()
+    fh.detach()
+    contents = buf.getvalue()
 
-    with open(precomplete, "r") as fh:
-        after = fh.readlines()
+    after = _read_text_lines(contents)
     # Create diff file
     diff_path = os.path.join(context.config["work_dir"], "precomplete.diff")
     with open(diff_path, "w") as fh:
         for line in difflib.ndiff(before, after):
             fh.write(line)
     utils.copy_to_dir(diff_path, context.config["artifact_dir"], target="public/logs/precomplete.diff")
+    return contents
 
 
 # _ensure_one_precomplete {{{1

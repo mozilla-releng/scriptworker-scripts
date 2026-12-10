@@ -686,6 +686,22 @@ def test_update_precomplete(context, num_precomplete, raises, mocker):
         sign._update_precomplete(context, work_dir)
 
 
+@pytest.mark.parametrize(
+    "contents,expected",
+    (
+        (
+            b'remove "a/libclearkey.dylib"\r\nremove "a/unrelated"\r\n',
+            b'remove "a/libclearkey.dylib"\nremove "a/libclearkey.dylib.sig"\nremove "a/unrelated"\n',
+        ),
+        (b'remove "Foo.app/Contents/MacOS/XUL"\n', b'remove "Foo.app/Contents/MacOS/XUL"\nremove "Foo.app/Contents/Resources/XUL.sig"\n'),
+        (b"", b""),
+    ),
+)
+def test_update_precomplete_contents(context, contents, expected):
+    assert sign._update_precomplete_contents(context, contents) == expected
+    assert os.path.exists(os.path.join(context.config["artifact_dir"], "public/logs/precomplete.diff"))
+
+
 def test_update_precomplete_adds_sig_instructions(context):
     work_dir = context.config["work_dir"]
     path = os.path.join(work_dir, "foo")
