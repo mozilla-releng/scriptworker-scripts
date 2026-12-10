@@ -9,8 +9,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
-from contextlib import contextmanager
 from hashlib import file_digest, sha256
 from io import BufferedRandom, BytesIO
 from unittest import mock
@@ -18,14 +18,25 @@ from unittest import mock
 import aiohttp
 import pytest
 import winsign.sign
-from conftest import BASE_DIR, SERVER_CONFIG_PATH, TEST_CERT_TYPE, TEST_DATA_DIR, die, does_not_raise, noop_async, noop_sync
-from scriptworker.utils import makedirs
+from conftest import (
+    ARCHIVE_MTIME,
+    BASE_DIR,
+    TEST_CERT_TYPE,
+    TEST_DATA_DIR,
+    die,
+    does_not_raise,
+    make_tarfile,
+    make_test_tarfile,
+    make_zipfile,
+    noop_async,
+    noop_sync,
+)
 
 import signingscript.sign as sign
 import signingscript.utils as utils
+from signingscript.archive import ArchiveListing
 from signingscript.exceptions import SigningScriptError
 from signingscript.script import set_up_gpg_keyring
-from signingscript.utils import get_hash
 
 # helper constants, fixtures, functions {{{1
 
@@ -48,21 +59,6 @@ def async_mock_return_value(value):
         return future
 
 
-@contextmanager
-def context_die(*args, **kwargs):
-    raise SigningScriptError("dying")
-
-
-def is_tarfile(archive):
-    try:
-        import tarfile
-
-        tarfile.open(archive)
-    except tarfile.ReadError:
-        return False
-    return True
-
-
 class MockedSession:
     def __init__(self, signed_file=None, signature=None, exception=None):
         self.signed_file = signed_file
@@ -81,32 +77,6 @@ class MockedSession:
         if self.exception:
             resp.json.side_effect = self.exception
         return resp
-
-
-async def assert_file_permissions(archive):
-    with tarfile.open(archive, mode="r") as t:
-        for member in t.getmembers():
-            assert member.uid == 0
-            assert member.gid == 0
-
-
-async def helper_archive(context, filename, create_fn, extract_fn, *args):
-    tmpdir = context.config["artifact_dir"]
-    archive = os.path.join(context.config["work_dir"], filename)
-    # Add a directory to tickle the tarfile isfile() call
-    files = [__file__, SERVER_CONFIG_PATH]
-    await create_fn(context, archive, [__file__, SERVER_CONFIG_PATH], *args, tmp_dir=BASE_DIR)
-    # Not relevant for zip
-    if is_tarfile(archive):
-        await assert_file_permissions(archive)
-    await extract_fn(context, archive, *args, tmp_dir=tmpdir)
-    for path in files:
-        target_path = os.path.join(tmpdir, os.path.relpath(path, BASE_DIR))
-        assert os.path.exists(target_path)
-        assert os.path.isfile(target_path)
-        hash1 = get_hash(path)
-        hash2 = get_hash(target_path)
-        assert hash1 == hash2
 
 
 async def fake_retry_async(func, args=(), kwargs=None, attempts=5, sleeptime_kwargs=None):
@@ -505,6 +475,62 @@ async def test_sign_xpi(context, mocker, filename, id, raises):
 
 
 # sign_widevine {{{1
+def get_umask():
+    umask = os.umask(0)
+    os.umask(umask)
+    return umask
+
+
+def read_test_tarfile(path):
+    """Return a list of (TarInfo, contents) for every member of a tarball."""
+    with tarfile.open(path) as t:
+        return [(m, t.extractfile(m).read() if m.isreg() else None) for m in t]
+
+
+def make_test_zipfile(path, entries):
+    """Write a zipfile at `path`.
+
+    `entries` is a list of (name, contents, unix mode, compress type).
+    """
+    with zipfile.ZipFile(path, mode="w") as z:
+        for name, data, mode, compress_type in entries:
+            info = zipfile.ZipInfo(name, (2010, 1, 1, 0, 0, 0))
+            info.external_attr = mode << 16 | (0x10 if name.endswith("/") else 0)
+            info.compress_type = compress_type
+            z.writestr(info, data)
+    return path
+
+
+def read_test_zipfile(path):
+    """Return a list of (ZipInfo, contents) for every member of a zipfile."""
+    with zipfile.ZipFile(path) as z:
+        return [(i, z.read(i)) for i in z.infolist()]
+
+
+def fake_widevine_signer(context, calls):
+    """Return a fake `sign_widevine_with_autograph`, recording its calls in `calls`."""
+
+    async def fake(context_, from_, blessed, fmt, to=None):
+        with open(from_, "rb") as fh:
+            data = fh.read()
+        calls.append({"from": from_, "contents": data, "blessed": blessed, "fmt": fmt, "to": to})
+        with open(to, "wb") as fh:
+            fh.write(b"sig %d %s" % (blessed, data))
+        return to
+
+    return fake
+
+
+def assert_signed_in_tmp_dir(context, calls):
+    """Signing only ever happens on temp files, named after nothing in the archive."""
+    for call in calls:
+        assert os.path.dirname(os.path.dirname(call["from"])) == context.config["work_dir"]
+        assert re.fullmatch(r"member\d+", os.path.basename(call["from"]))
+        if call.get("to"):
+            assert os.path.dirname(call["to"]) == os.path.dirname(call["from"])
+            assert re.fullmatch(r"member\d+\.sig", os.path.basename(call["to"]))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "filename,fmt,raises,should_sign,orig_files",
@@ -525,55 +551,309 @@ async def test_sign_xpi(context, mocker, filename, id, raises):
         ("foo.zip", "autograph_widevine", False, True, None),
         ("foo.dmg", "autograph_widevine", True, True, None),
         ("foo.tar.bz2", "autograph_widevine", False, True, None),
+        ("foo.tar.xz", "autograph_widevine", False, True, None),
     ),
 )
 async def test_sign_widevine(context, mocker, filename, fmt, raises, should_sign, orig_files):
     if should_sign:
-        files = orig_files or ["isdir/firefox", "firefox/firefox", "y/plugin-container", "z/blah", "ignore"]
+        files = orig_files or ["isdir/firefox/", "firefox/firefox", "y/plugin-container", "z/blah", "ignore"]
     else:
         files = orig_files or ["z/blah", "ignore"]
-
-    async def fake_filelist(*args, **kwargs):
-        return files
-
-    async def fake_unzip(_, f, **kwargs):
-        assert f.endswith(".zip")
-        return files
-
-    async def fake_untar(_, f, comp, **kwargs):
-        assert f.endswith(".tar.{}".format(comp.lstrip(".")))
-        return files
-
-    async def fake_sign(_, f, fmt, **kwargs):
-        if f.endswith("firefox"):
-            assert fmt == "widevine"
-        elif f.endswith("container"):
-            assert fmt == "widevine_blessed"
-        else:
-            assert False, "unexpected file and format {} {}!".format(f, fmt)
-        if "MacOS" in f:
-            assert f not in files, "We should have renamed this file!"
-
-    def fake_isfile(path):
-        return "isdir" not in path
-
-    mocker.patch.object(sign, "_get_tarfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_tarfile", new=fake_untar)
-    mocker.patch.object(sign, "_get_zipfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_zipfile", new=fake_unzip)
-    mocker.patch.object(sign, "sign_file", new=noop_async)
-    mocker.patch.object(sign, "sign_widevine_with_autograph", new=noop_async)
-    mocker.patch.object(sign, "makedirs", new=noop_sync)
-    mocker.patch.object(sign, "_update_precomplete", new=noop_sync)
-    mocker.patch.object(sign, "_create_tarfile", new=noop_async)
-    mocker.patch.object(sign, "_create_zipfile", new=noop_async)
-    mocker.patch.object(os.path, "isfile", new=fake_isfile)
+    files = files + ["precomplete"]
+    path = os.path.join(context.config["work_dir"], filename)
+    if filename.endswith(".zip"):
+        make_zipfile(path, files, contents=b"contents")
+    elif ".tar." in filename:
+        make_test_tarfile(path, [(f, "dir", None, 0o755) if f.endswith("/") else (f, "file", b"contents", 0o644) for f in files])
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
 
     if raises:
         with pytest.raises(SigningScriptError):
-            await sign.sign_widevine(context, filename, fmt)
+            await sign.sign_widevine(context, path, fmt)
+        return
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    assert await sign.sign_widevine(context, path, fmt) == path
+    assert_signed_in_tmp_dir(context, calls)
+    if not should_sign:
+        assert calls == []
+        with open(path, "rb") as fh:
+            assert fh.read() == orig_contents
+        return
+
+    if orig_files:
+        expected_sigs = {
+            "foo.app/Contents/Resources/firefox.sig": False,
+            "foo.app/Contents/MacOS/bar.app/Contents/Resources/plugin-container.sig": True,
+        }
     else:
-        await sign.sign_widevine(context, filename, fmt)
+        expected_sigs = {"firefox/firefox.sig": False, "y/plugin-container.sig": True}
+    if filename.endswith(".zip"):
+        names = [info.filename for info, _ in read_test_zipfile(path)]
+    else:
+        names = [member.name for member, _ in read_test_tarfile(path)]
+    for sig, blessed in expected_sigs.items():
+        assert sig in names
+    assert sorted(call["blessed"] for call in calls) == sorted(expected_sigs.values())
+    assert all(call["fmt"] == fmt for call in calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compression", ("gz", "bz2", "xz"))
+async def test_sign_widevine_tar_output(context, mocker, compression):
+    """Check the members and metadata of the signed tarball, with each sig right after the file it signs."""
+    precomplete = b'remove "firefox"\r\nremove "libxul.so"\nremove "Foo.app/Contents/MacOS/XUL"\nremove "plugin-container"\nrmdir "a/"\n'
+    entries = [
+        ("./", "dir", None, 0o755),
+        ("./firefox/", "dir", None, 0o755),
+        ("./firefox/firefox", "file", b"firefox", 0o4755),
+        ("./firefox/libxul.so", "file", b"xul", 0o700),
+        ("./firefox/plugin-container", "file", b"plugin-container", 0o640),
+        ("./firefox/firefox-bin", "file", b"firefox-bin", 0o775),
+        ("./firefox/firefox-bin.sig", "file", b"already signed", 0o644),
+        ("./firefox/precomplete", "file", precomplete, 0o664),
+        ("./firefox/readme.txt", "file", b"readme", 0o444),
+        ("./firefox/sub/", "dir", None, 0o700),
+        ("./firefox/link", "symlink", "sub/../readme.txt", 0o777),
+        ("./firefox/dirlink", "symlink", "sub", 0o777),
+        ("./firefox/dangling", "symlink", "missing", 0o777),
+        ("./Foo.app/Contents/MacOS/XUL", "file", b"mac xul", 0o755),
+    ]
+    path = make_test_tarfile(os.path.join(context.config["work_dir"], f"target.tar.{compression}"), entries)
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
+    start = time.time()
+
+    assert await sign.sign_widevine(context, path, "autograph_widevine") == path
+
+    assert_signed_in_tmp_dir(context, calls)
+    assert sorted(call["contents"] for call in calls) == [b"firefox", b"mac xul", b"plugin-container", b"xul"]
+    new_mode = 0o666 & ~get_umask()
+    new_precomplete = (
+        b'remove "firefox"\nremove "firefox.sig"\nremove "libxul.so"\nremove "libxul.so.sig"\n'
+        b'remove "Foo.app/Contents/MacOS/XUL"\nremove "Foo.app/Contents/Resources/XUL.sig"\n'
+        b'remove "plugin-container"\nremove "plugin-container.sig"\nrmdir "a/"\n'
+    )
+    # name, type, mode, linkname, contents, whether the mtime is new
+    expected = [
+        ("firefox/firefox", tarfile.REGTYPE, 0o755, "", b"firefox", False),
+        ("firefox/firefox.sig", tarfile.REGTYPE, new_mode, "", b"sig 0 firefox", True),
+        ("firefox/libxul.so", tarfile.REGTYPE, 0o700, "", b"xul", False),
+        ("firefox/libxul.so.sig", tarfile.REGTYPE, new_mode, "", b"sig 0 xul", True),
+        ("firefox/plugin-container", tarfile.REGTYPE, 0o640, "", b"plugin-container", False),
+        ("firefox/plugin-container.sig", tarfile.REGTYPE, new_mode, "", b"sig 1 plugin-container", True),
+        ("firefox/firefox-bin", tarfile.REGTYPE, 0o755, "", b"firefox-bin", False),
+        ("firefox/firefox-bin.sig", tarfile.REGTYPE, 0o644, "", b"already signed", False),
+        ("firefox/precomplete", tarfile.REGTYPE, 0o644, "", new_precomplete, True),
+        ("firefox/readme.txt", tarfile.REGTYPE, 0o644, "", b"readme", False),
+        ("firefox/link", tarfile.SYMTYPE, 0o777, "readme.txt", None, True),
+        ("Foo.app/Contents/MacOS/XUL", tarfile.REGTYPE, 0o755, "", b"mac xul", False),
+        ("Foo.app/Contents/Resources/XUL.sig", tarfile.REGTYPE, new_mode, "", b"sig 0 mac xul", True),
+    ]
+    with open(path, "rb") as fh:
+        magic = fh.read(6)
+    assert magic.startswith({"gz": b"\x1f\x8b", "bz2": b"BZh", "xz": b"\xfd7zXZ\x00"}[compression])
+    members = read_test_tarfile(path)
+    assert [(m.name, m.type, m.mode, m.linkname, data) for m, data in members] == [e[:5] for e in expected]
+    for (member, _), (*_, new_mtime) in zip(members, expected):
+        assert (member.uid, member.gid, member.uname, member.gname) == (0, 0, "", "")
+        if new_mtime:
+            assert member.mtime >= int(start)
+        else:
+            assert member.mtime == ARCHIVE_MTIME
+        # mtimes are written as floats, which need pax headers
+        assert "mtime" in member.pax_headers
+    with open(os.path.join(context.config["artifact_dir"], "public/logs/precomplete.diff")) as fh:
+        diff = fh.read()
+    assert '+ remove "Foo.app/Contents/Resources/XUL.sig"\n' in diff
+    assert '+ remove "firefox.sig"\n' in diff
+
+
+@pytest.mark.asyncio
+async def test_sign_widevine_tar_gz_header(context, mocker):
+    path = make_test_tarfile(os.path.join(context.config["work_dir"], "target.tar.gz"), [("firefox", "file", b"x", 0o755), ("precomplete", "file", b"", 0o644)])
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, []))
+    await sign.sign_widevine(context, path, "autograph_widevine")
+    with open(path, "rb") as fh:
+        header = fh.read(64)
+    # FNAME flag, and the name of the tarball without the .gz
+    assert header[3] & 8
+    assert header[10:].split(b"\0")[0] == b"target.tar"
+
+
+@pytest.mark.asyncio
+async def test_sign_widevine_zip_output(context, mocker):
+    """Check the members and metadata of the signed zipfile, with each sig right after the file it signs."""
+    precomplete = b'remove "firefox.exe"\r\nremove "xul.dll"\r\nremove "plugin-container.exe"\r\n'
+    entries = [
+        ("./firefox/", b"", 0o40755, zipfile.ZIP_STORED),
+        ("./firefox/firefox.exe", b"firefox", 0o100755, zipfile.ZIP_DEFLATED),
+        ("./firefox/xul.dll", b"xul" * 100, 0o100644, zipfile.ZIP_STORED),
+        ("./firefox/plugin-container.exe", b"plugin-container", 0, zipfile.ZIP_DEFLATED),
+        ("./firefox/clearkey.dll", b"clearkey", 0o100644, zipfile.ZIP_DEFLATED),
+        ("./firefox/clearkey.dll.sig", b"already signed", 0o100644, zipfile.ZIP_DEFLATED),
+        ("./firefox/precomplete", precomplete, 0o100600, zipfile.ZIP_DEFLATED),
+        ("./firefox/empty/", b"", 0o40700, zipfile.ZIP_STORED),
+        ("./firefox/link", b"firefox.exe", 0o120777, zipfile.ZIP_DEFLATED),
+    ]
+    path = make_test_zipfile(os.path.join(context.config["work_dir"], "target.zip"), entries)
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
+    start = time.localtime(time.time() - 2)[:6]
+
+    assert await sign.sign_widevine(context, path, "autograph_widevine") == path
+
+    assert_signed_in_tmp_dir(context, calls)
+    umask = get_umask()
+    file_attr = (0o100000 | (0o666 & ~umask)) << 16
+    dir_attr = (0o40000 | (0o777 & ~umask)) << 16 | 0x10
+    new_precomplete = b'remove "firefox.exe"\nremove "firefox.exe.sig"\nremove "xul.dll"\nremove "xul.dll.sig"\n'
+    new_precomplete += b'remove "plugin-container.exe"\nremove "plugin-container.exe.sig"\n'
+    expected = [
+        ("firefox/", b""),
+        ("firefox/firefox.exe", b"firefox"),
+        ("firefox/firefox.exe.sig", b"sig 0 firefox"),
+        ("firefox/xul.dll", b"xul" * 100),
+        ("firefox/xul.dll.sig", b"sig 0 " + b"xul" * 100),
+        ("firefox/plugin-container.exe", b"plugin-container"),
+        ("firefox/plugin-container.exe.sig", b"sig 1 plugin-container"),
+        ("firefox/clearkey.dll", b"clearkey"),
+        ("firefox/clearkey.dll.sig", b"already signed"),
+        ("firefox/precomplete", new_precomplete),
+        ("firefox/empty/", b""),
+        ("firefox/link", b"firefox.exe"),
+    ]
+    infos = read_test_zipfile(path)
+    assert [(info.filename, data) for info, data in infos] == expected
+    for info, _ in infos:
+        assert info.date_time >= start
+        if info.is_dir():
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_STORED, dir_attr)
+        else:
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_DEFLATED, file_attr)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entries",
+    (
+        # no precomplete
+        [("firefox", b"x")],
+        # two precompletes
+        [("firefox", b"x"), ("precomplete", b""), ("a/precomplete", b"")],
+        # precomplete is a directory
+        [("firefox", b"x"), ("precomplete/", b"")],
+        # the sig file would clash with a directory
+        [("firefox", b"x"), ("precomplete", b""), ("firefox.sig/", b"")],
+        # duplicate members
+        [("firefox", b"x"), ("precomplete", b""), ("./precomplete", b"")],
+        # a member inside a file
+        [("firefox", b"x"), ("precomplete", b""), ("firefox/x", b"")],
+    ),
+)
+async def test_sign_widevine_zip_refuses(context, mocker, entries):
+    path = os.path.join(context.config["work_dir"], "target.zip")
+    with zipfile.ZipFile(path, mode="w") as z:
+        for name, data in entries:
+            z.writestr(name, data)
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
+    with pytest.raises(SigningScriptError):
+        await sign.sign_widevine(context, path, "autograph_widevine")
+    assert calls == []
+    with open(path, "rb") as fh:
+        assert fh.read() == orig_contents
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entries",
+    (
+        # no precomplete
+        [("firefox", "file", b"x", 0o755)],
+        # two precompletes
+        [("firefox", "file", b"x", 0o755), ("precomplete", "file", b"", 0o644), ("a/precomplete", "file", b"", 0o644)],
+        # precomplete is a symlink
+        [("firefox", "file", b"x", 0o755), ("x", "file", b"", 0o644), ("precomplete", "symlink", "x", 0o777)],
+        # the sig file would clash with a directory
+        [("firefox", "file", b"x", 0o755), ("precomplete", "file", b"", 0o644), ("firefox.sig", "dir", None, 0o755)],
+        # hardlinks are refused
+        [("firefox", "file", b"x", 0o755), ("precomplete", "file", b"", 0o644), ("hard", "hardlink", "firefox", 0o644)],
+    ),
+)
+async def test_sign_widevine_tar_refuses(context, mocker, entries):
+    path = os.path.join(context.config["work_dir"], "target.tar.gz")
+    make_test_tarfile(path, entries)
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
+    with pytest.raises(SigningScriptError):
+        await sign.sign_widevine(context, path, "autograph_widevine")
+    assert calls == []
+    with open(path, "rb") as fh:
+        assert fh.read() == orig_contents
+
+
+@pytest.mark.asyncio
+async def test_sign_widevine_tar_symlink_output(context, mocker):
+    """A symlink with a name to sign is repacked as it is, and not signed."""
+    entries = [
+        ("firefox/real", "file", b"real", 0o755),
+        ("firefox/firefox", "symlink", "real", 0o777),
+        ("firefox/precomplete", "file", b'remove "firefox"\n', 0o644),
+    ]
+    path = make_test_tarfile(os.path.join(context.config["work_dir"], "target.tar.gz"), entries)
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
+    # Only a symlink has a name to sign: the archive is left alone
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    await sign.sign_widevine(context, path, "autograph_widevine")
+    with open(path, "rb") as fh:
+        assert fh.read() == orig_contents
+    assert calls == []
+
+    entries.append(("firefox/libxul.so", "file", b"xul", 0o755))
+    make_test_tarfile(path, entries)
+    await sign.sign_widevine(context, path, "autograph_widevine")
+    assert [(m.name, m.type, data) for m, data in read_test_tarfile(path)] == [
+        ("firefox/real", tarfile.REGTYPE, b"real"),
+        ("firefox/firefox", tarfile.SYMTYPE, None),
+        ("firefox/precomplete", tarfile.REGTYPE, b'remove "firefox"\nremove "firefox.sig"\n'),
+        ("firefox/libxul.so", tarfile.REGTYPE, b"xul"),
+        ("firefox/libxul.so.sig", tarfile.REGTYPE, b"sig 0 xul"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ("target.zip", "target.tar.gz", "target.tar.xz"))
+async def test_sign_widevine_refuses_corrupt_archive(context, mocker, filename):
+    path = os.path.join(context.config["work_dir"], filename)
+    with open(path, "wb") as fh:
+        fh.write(b"not an archive")
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=die)
+    with pytest.raises(SigningScriptError):
+        await sign.sign_widevine(context, path, "autograph_widevine")
+
+
+@pytest.mark.parametrize(
+    "contents,expected",
+    (
+        (
+            b'remove "a/libclearkey.dylib"\r\nremove "a/unrelated"\r\n',
+            b'remove "a/libclearkey.dylib"\nremove "a/libclearkey.dylib.sig"\nremove "a/unrelated"\n',
+        ),
+        (b'remove "Foo.app/Contents/MacOS/XUL"\n', b'remove "Foo.app/Contents/MacOS/XUL"\nremove "Foo.app/Contents/Resources/XUL.sig"\n'),
+        (b"", b""),
+    ),
+)
+def test_update_precomplete_contents(context, contents, expected):
+    assert sign._update_precomplete_contents(context, contents) == expected
+    assert os.path.exists(os.path.join(context.config["artifact_dir"], "public/logs/precomplete.diff"))
 
 
 @pytest.mark.asyncio
@@ -586,29 +866,17 @@ async def test_sign_widevine(context, mocker, filename, fmt, raises, should_sign
     ),
 )
 async def test_sign_widevine_extra_blessed(context, mocker, filename, extra_blessed, expected):
-    files = ["a/firefox.exe", "a/xul.dll", "a/plugin-container.exe", "a/other.dll"]
-    signed = {}
+    files = ["a/firefox.exe", "a/xul.dll", "a/plugin-container.exe", "a/other.dll", "precomplete"]
+    path = os.path.join(context.config["work_dir"], filename)
+    if filename.endswith(".zip"):
+        make_test_zipfile(path, [(f, f.encode(), 0o644, zipfile.ZIP_DEFLATED) for f in files])
+    else:
+        make_test_tarfile(path, [(f, "file", f.encode(), 0o644) for f in files])
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
 
-    async def fake_filelist(*args, **kwargs):
-        return list(files)
-
-    async def fake_sign(_, from_, blessed, fmt, to=None):
-        signed[from_] = blessed
-
-    mocker.patch.object(sign, "_get_tarfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_tarfile", new=fake_filelist)
-    mocker.patch.object(sign, "_get_zipfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_zipfile", new=fake_filelist)
-    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_sign)
-    mocker.patch.object(sign, "makedirs", new=noop_sync)
-    mocker.patch.object(sign, "remove_extra_files", new=noop_sync)
-    mocker.patch.object(sign, "_update_precomplete", new=noop_sync)
-    mocker.patch.object(sign, "_create_tarfile", new=noop_async)
-    mocker.patch.object(sign, "_create_zipfile", new=noop_async)
-    mocker.patch.object(os.path, "isfile", return_value=True)
-
-    await sign.sign_widevine(context, filename, "autograph_widevine", widevine_extra_blessed=extra_blessed)
-    assert signed == expected
+    await sign.sign_widevine(context, path, "autograph_widevine", widevine_extra_blessed=extra_blessed)
+    assert {call["contents"].decode(): call["blessed"] for call in calls} == expected
 
 
 @pytest.mark.parametrize(
@@ -625,14 +893,18 @@ def test_get_widevine_signing_files_extra_blessed(file_list, expected):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filename", ("target.zip", "target.tar.xz"))
 async def test_sign_widevine_extra_blessed_missing(context, mocker, filename):
-    async def fake_filelist(*args, **kwargs):
-        return ["a/firefox", "a/libxul.so", "a/plugin-container"]
-
-    mocker.patch.object(sign, "_get_tarfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_get_zipfile_files", new=fake_filelist)
+    files = ["a/firefox", "a/libxul.so", "a/plugin-container", "precomplete"]
+    path = os.path.join(context.config["work_dir"], filename)
+    if filename.endswith(".zip"):
+        make_test_zipfile(path, [(f, f.encode(), 0o644, zipfile.ZIP_DEFLATED) for f in files])
+    else:
+        make_test_tarfile(path, [(f, "file", f.encode(), 0o644) for f in files])
+    calls = []
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_widevine_signer(context, calls))
 
     with pytest.raises(SigningScriptError, match=r"not found in archive: \['firefox.exe'\]"):
-        await sign.sign_widevine(context, filename, "autograph_widevine", widevine_extra_blessed=["firefox.exe"])
+        await sign.sign_widevine(context, path, "autograph_widevine", widevine_extra_blessed=["firefox.exe"])
+    assert calls == []
 
 
 def test_widevine_optionally_blessed_files_are_already_signed():
@@ -648,414 +920,112 @@ def test_should_sign_windows(filenames, expected):
         assert sign._should_sign_windows(f) == expected
 
 
-# _update_precomplete {{{1
-@pytest.mark.parametrize("num_precomplete,raises", ((1, False), (0, True), (2, True)))
-def test_update_precomplete(context, num_precomplete, raises, mocker):
-    work_dir = context.config["work_dir"]
-    for i in range(0, num_precomplete):
-        path = os.path.join(work_dir, "foo", str(i))
-        makedirs(path)
-        with open(os.path.join(path, "precomplete"), "w") as fh:
-            fh.write('remove "blah"\n')
-    if raises:
+def _make_tarball_with_symlink(path, entries):
+    """Write a gzipped tarball of (name, contents) files and (name, None, link target) symlinks."""
+    with tarfile.open(path, mode="w:gz") as t:
+        for name, data, *link in entries:
+            info = tarfile.TarInfo(name)
+            if data is None:
+                info.type = tarfile.SYMTYPE
+                info.linkname = link[0]
+                t.addfile(info)
+            else:
+                info.size = len(data)
+                t.addfile(info, BytesIO(data))
+    return path
+
+
+@pytest.mark.asyncio
+async def test_sign_widevine_tar_skips_symlinks(context, mocker):
+    """Symlinks are repacked as they are, and never signed."""
+    path = _make_tarball_with_symlink(
+        os.path.join(context.config["work_dir"], "target.tar.gz"),
+        [
+            ("firefox/real", b"real"),
+            ("firefox/plugin-container", None, "real"),
+            ("firefox/libxul.so", b"xul"),
+            ("firefox/precomplete", b'remove "libxul.so"\nremove "plugin-container"\n'),
+        ],
+    )
+    signed = []
+
+    async def fake_sign(context, from_, blessed, fmt, to=None):
+        with open(from_, "rb") as fh:
+            data = fh.read()
+        signed.append(data)
+        with open(to, "wb") as fh:
+            fh.write(b"sig " + data)
+
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=fake_sign)
+
+    await sign.sign_widevine(context, path, "autograph_widevine")
+
+    assert signed == [b"xul"]
+    with tarfile.open(path) as t:
+        members = {m.name: (m.type, m.linkname) for m in t}
+    assert members["firefox/plugin-container"] == (tarfile.SYMTYPE, "real")
+    assert "firefox/plugin-container.sig" not in members
+    assert "firefox/libxul.so.sig" in members
+
+
+@pytest.mark.asyncio
+async def test_sign_widevine_tar_extra_blessed_symlink(context, mocker):
+    """`widevine_extra_blessed` files must be regular files."""
+    path = _make_tarball_with_symlink(
+        os.path.join(context.config["work_dir"], "target.tar.gz"),
+        [
+            ("a/real.exe", b"real"),
+            ("a/firefox.exe", None, "real.exe"),
+            ("a/xul.dll", b"xul"),
+            ("precomplete", b""),
+        ],
+    )
+    mocker.patch.object(sign, "sign_widevine_with_autograph", new=noop_async)
+
+    with pytest.raises(SigningScriptError, match=r"not found in archive: \['firefox.exe'\]"):
+        await sign.sign_widevine(context, path, "autograph_widevine", widevine_extra_blessed=["firefox.exe"])
+
+
+# _get_precomplete_member {{{1
+@pytest.mark.parametrize(
+    "members,expected",
+    (
+        ({0: ("a/precomplete", True)}, 0),
+        ({0: ("x", True), 1: (".hidden/precomplete", True), 2: ("precomplete", True)}, 2),
+        ({}, None),
+        ({0: ("x", True)}, None),
+        ({0: ("a/precomplete", True), 1: ("b/precomplete", True)}, None),
+        ({0: ("precomplete", False)}, None),
+    ),
+)
+def test_get_precomplete_member(members, expected):
+    listing = ArchiveListing(
+        members=[],
+        names={index: name for index, (name, _) in members.items()},
+        files={},
+        regular={index: name for index, (name, regular) in members.items() if regular},
+        non_dir_names=set(),
+    )
+    if expected is None:
         with pytest.raises(SigningScriptError):
-            sign._update_precomplete(context, work_dir)
+            sign._get_precomplete_member("foo.zip", listing)
     else:
-        sign._update_precomplete(context, work_dir)
+        assert sign._get_precomplete_member("foo.zip", listing) == expected
 
 
 def test_update_precomplete_adds_sig_instructions(context):
-    work_dir = context.config["work_dir"]
-    path = os.path.join(work_dir, "foo")
-    makedirs(path)
-    precomplete = os.path.join(path, "precomplete")
-    with open(precomplete, "w") as fh:
-        fh.write('remove "a/libclearkey.dylib"\n')
-        fh.write('remove "a/unrelated"\n')
-        fh.write('rmdir "a/"\n')
-    sign._update_precomplete(context, work_dir)
-    with open(precomplete) as fh:
-        assert fh.readlines() == [
-            'remove "a/libclearkey.dylib"\n',
-            'remove "a/libclearkey.dylib.sig"\n',
-            'remove "a/unrelated"\n',
-            'rmdir "a/"\n',
-        ]
+    contents = b'remove "a/libclearkey.dylib"\nremove "a/unrelated"\nrmdir "a/"\n'
+    assert sign._update_precomplete_contents(context, contents) == (
+        b'remove "a/libclearkey.dylib"\nremove "a/libclearkey.dylib.sig"\nremove "a/unrelated"\nrmdir "a/"\n'
+    )
+    with open(os.path.join(context.config["artifact_dir"], "public/logs/precomplete.diff")) as fh:
+        assert fh.read() == '  remove "a/libclearkey.dylib"\n+ remove "a/libclearkey.dylib.sig"\n  remove "a/unrelated"\n  rmdir "a/"\n'
 
 
 def test_update_precomplete_is_idempotent(context):
     """Signing an already-signed build must not add a second `remove` for the sig file."""
-    work_dir = context.config["work_dir"]
-    path = os.path.join(work_dir, "foo")
-    makedirs(path)
-    precomplete = os.path.join(path, "precomplete")
-    with open(precomplete, "w") as fh:
-        fh.write('remove "a/libclearkey.dylib"\n')
-        fh.write('remove "a/unrelated"\n')
-    sign._update_precomplete(context, work_dir)
-    with open(precomplete) as fh:
-        once = fh.read()
-    sign._update_precomplete(context, work_dir)
-    with open(precomplete) as fh:
-        assert fh.read() == once
-
-
-# remove_extra_files {{{1
-def test_remove_extra_files(context):
-    extra = ["a", "b/c"]
-    good = ["d", "e/f"]
-    work_dir = context.config["work_dir"]
-    all_files = []
-    for f in extra + good:
-        path = os.path.join(work_dir, f)
-        makedirs(os.path.dirname(path))
-        with open(path, "w") as fh:
-            fh.write("x")
-        if f in good:
-            all_files.append(path)
-    for f in good:
-        assert os.path.exists(os.path.join(work_dir, f))
-    output = sign.remove_extra_files(work_dir, all_files)
-    for f in extra:
-        path = os.path.realpath(os.path.join(work_dir, f))
-        assert path in output
-        assert not os.path.exists(path)
-    for f in good:
-        assert os.path.exists(os.path.join(work_dir, f))
-
-
-# _extract_zipfile _create_zipfile {{{1
-@pytest.mark.asyncio
-async def test_get_zipfile_files():
-    assert sorted(await sign._get_zipfile_files(os.path.join(TEST_DATA_DIR, "test.zip"))) == ["a", "b", "c/", "c/d", "c/e/", "c/e/f"]
-
-
-@pytest.mark.asyncio
-async def test_working_zipfile(context):
-    await helper_archive(context, "foo.zip", sign._create_zipfile, sign._extract_zipfile)
-    files = ["c/d", "c/e/f"]
-    tmp_dir = os.path.join(context.config["work_dir"], "foo")
-    expected = [os.path.join(tmp_dir, f) for f in files]
-    assert await sign._extract_zipfile(context, os.path.join(TEST_DATA_DIR, "test.zip"), files=files, tmp_dir=tmp_dir) == expected
-    for f in expected:
-        assert os.path.exists(f)
-
-
-@pytest.mark.asyncio
-async def test_bad_create_zipfile(context, mocker):
-    mocker.patch.object(zipfile, "ZipFile", new=context_die)
-    with pytest.raises(SigningScriptError):
-        await sign._create_zipfile(context, "foo.zip", [])
-
-
-@pytest.mark.asyncio
-async def test_bad_extract_zipfile(context, mocker):
-    mocker.patch.object(sign, "rm", new=die)
-    with pytest.raises(SigningScriptError):
-        await sign._extract_zipfile(context, "foo.zip")
-
-
-# archive member name validation {{{1
-def _tarinfo(name, kind="file", linkname=""):
-    info = tarfile.TarInfo(name)
-    info.type = {
-        "file": tarfile.REGTYPE,
-        "dir": tarfile.DIRTYPE,
-        "symlink": tarfile.SYMTYPE,
-        "hardlink": tarfile.LNKTYPE,
-        "fifo": tarfile.FIFOTYPE,
-        "chr": tarfile.CHRTYPE,
-    }[kind]
-    info.linkname = linkname
-    return info
-
-
-# A typical mac bundle layout, with internal symlinks
-_BUNDLE = [
-    ("./", "dir"),
-    ("./Foo.app/Contents/MacOS/foo", "file"),
-    ("./Foo.app/Contents/Frameworks/Bar.framework/Versions/A/Bar", "file"),
-    ("./Foo.app/Contents/Frameworks/Bar.framework/Versions/Current", "symlink", "A"),
-    ("./Foo.app/Contents/Frameworks/Bar.framework/Bar", "symlink", "Versions/Current/Bar"),
-    ("./Foo.app/Contents/Resources/link", "symlink", "../MacOS/foo"),
-]
-
-
-@pytest.mark.parametrize(
-    "extra",
-    (
-        [],
-        [("dangling", "symlink", "does/not/exist")],
-        [("a/up", "symlink", "../Foo.app")],
-        # a plain chain of links is fine
-        [("l0", "symlink", "Foo.app")] + [("l{}".format(i), "symlink", "l{}".format(i - 1)) for i in range(1, 20)],
-    ),
-)
-def test_validate_tar_members(extra):
-    sign._validate_tar_members([_tarinfo(*m) for m in _BUNDLE + extra])
-
-
-@pytest.mark.parametrize(
-    "extra",
-    (
-        [("hard", "hardlink", "Foo.app/Contents/MacOS/foo")],
-        [("pipe", "fifo")],
-        [("dev", "chr")],
-        [("./Foo.app/Contents/MacOS/foo", "file")],
-        [("Foo.app/Contents/MacOS/foo", "file")],
-        [("evil", "symlink", "/etc")],
-        [("evil", "symlink", "..")],
-        [("a/evil", "symlink", "../../etc")],
-        [("evil", "symlink", "")],
-        [("evil", "symlink", ".")],
-        [("a/evil", "symlink", "..")],
-        [("lnk", "symlink", "Foo.app"), ("lnk/x", "file")],
-        [("lnk/x", "file"), ("lnk", "symlink", "Foo.app")],
-        # each target looks contained by itself, but following d/y escapes
-        [("d/y", "symlink", "../a"), ("x", "symlink", "d/y/../../q")],
-        [("loop1", "symlink", "loop2"), ("loop2", "symlink", "loop1")],
-        [(".", "symlink", "Foo.app")],
-        # every link resolves to Foo.app, but resolving lN follows 2^N links
-        [("l0", "symlink", "Foo.app")] + [("l{}".format(i), "symlink", "l{0}/../l{0}".format(i - 1)) for i in range(1, 100)],
-    ),
-)
-def test_validate_tar_members_refuses(extra):
-    with pytest.raises(SigningScriptError):
-        sign._validate_tar_members([_tarinfo(*m) for m in _BUNDLE + extra])
-
-
-@pytest.mark.asyncio
-async def test_extract_tarfile_refuses_hardlink(context, tmp_path):
-    host_file = tmp_path / "host"
-    host_file.write_bytes(b"host file")
-    from_ = os.path.join(context.config["work_dir"], "evil.tar.gz")
-    with tarfile.open(from_, mode="w:gz") as t:
-        info = tarfile.TarInfo("ok")
-        info.size = 2
-        t.addfile(info, BytesIO(b"ok"))
-        t.addfile(_tarinfo("link", "hardlink", str(host_file)))
-    tmp_dir = os.path.join(context.config["work_dir"], "untarred")
-    with pytest.raises(SigningScriptError):
-        await sign._get_tarfile_files(from_, "gz")
-    with pytest.raises(SigningScriptError):
-        await sign._extract_tarfile(context, from_, "gz", tmp_dir=tmp_dir)
-    assert os.listdir(tmp_dir) == []
-    assert host_file.read_bytes() == b"host file"
-
-
-def make_zipfile(path, names, contents=b"hello"):
-    """Write a zipfile at `path` containing a member for each name in `names`."""
-    with zipfile.ZipFile(path, mode="w") as z:
-        for name in names:
-            z.writestr(name, b"" if name.endswith("/") else contents)
-    return path
-
-
-def make_tarfile(path, names, contents=b"hello"):
-    """Write a gzipped tarball at `path` containing a member for each name in `names`."""
-    with tarfile.open(path, mode="w:gz") as t:
-        for name in names:
-            info = tarfile.TarInfo(name=name)
-            if name.endswith("/"):
-                info.type = tarfile.DIRTYPE
-                t.addfile(info)
-            else:
-                info.size = len(contents)
-                t.addfile(info, BytesIO(contents))
-    return path
-
-
-@pytest.mark.parametrize(
-    "names,raises",
-    (
-        # well formed archives
-        (["a", "b", "c/", "c/d", "c/e/", "c/e/f"], False),
-        ([".", "./a", "./c/", "./c/d"], False),
-        (["c/e/f"], False),
-        # absolute member names
-        (["/etc/passwd"], True),
-        (["a", "/tmp/evil"], True),
-        (["/"], True),
-        # parent directory traversal
-        (["../evil"], True),
-        (["a/../../evil"], True),
-        (["a/.."], True),
-        # empty components
-        ([""], True),
-        (["a//b"], True),
-    ),
-)
-def test_validate_archive_member_names(names, raises):
-    if raises:
-        with pytest.raises(SigningScriptError):
-            sign._validate_archive_member_names(names)
-    else:
-        sign._validate_archive_member_names(names)
-
-
-@pytest.mark.parametrize(
-    "path,top_dir,expected",
-    (
-        ("/a/b/c", "/a", "b/c"),
-        ("/a/b/", "/a", "b"),
-        ("/a/./b", "/a", "b"),
-        ("/a", "/a", "."),
-        ("/etc/passwd", "/a", None),
-        ("/a/../b", "/a", None),
-        ("b/c", "/a", None),
-    ),
-)
-def test_relpath_in_dir(path, top_dir, expected):
-    if expected is None:
-        with pytest.raises(SigningScriptError):
-            sign._relpath_in_dir(path, top_dir)
-    else:
-        assert sign._relpath_in_dir(path, top_dir) == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ("/etc/passwd", "../evil", "a/../../evil", "a//b"))
-async def test_get_zipfile_files_illegal_member(context, name):
-    """A bad archive is refused when we first read it, before anything is extracted."""
-    from_ = os.path.join(context.config["work_dir"], "evil.zip")
-    make_zipfile(from_, ["ok", name])
-    with pytest.raises(SigningScriptError):
-        await sign._get_zipfile_files(from_)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ("/etc/passwd", "../evil", "a/../../evil", "a//b"))
-async def test_get_tarfile_files_illegal_member(context, name):
-    """A bad archive is refused when we first read it, before anything is extracted."""
-    from_ = os.path.join(context.config["work_dir"], "evil.tar.gz")
-    make_tarfile(from_, ["ok", name])
-    with pytest.raises(SigningScriptError):
-        await sign._get_tarfile_files(from_, "gz")
-
-
-@pytest.mark.asyncio
-async def test_get_tarfile_files_validates_non_file_members(context):
-    """Members we don't return still have to be sane: a bad name anywhere fails the archive."""
-    from_ = os.path.join(context.config["work_dir"], "evil.tar.gz")
-    with tarfile.open(from_, mode="w:gz") as t:
-        info = tarfile.TarInfo(name="ok")
-        info.size = 0
-        t.addfile(info, BytesIO(b""))
-        # A directory member, so it is filtered out of the return value.
-        t.addfile(tarfile.TarInfo(name="../evil"))
-    with pytest.raises(SigningScriptError):
-        await sign._get_tarfile_files(from_, "gz")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ("/etc/passwd", "../evil", "a/../../evil", "a//b"))
-async def test_extract_zipfile_illegal_member(context, name):
-    from_ = os.path.join(context.config["work_dir"], "evil.zip")
-    tmp_dir = os.path.join(context.config["work_dir"], "unzipped")
-    make_zipfile(from_, [name])
-    with pytest.raises(SigningScriptError):
-        await sign._extract_zipfile(context, from_, tmp_dir=tmp_dir)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ("/etc/passwd", "../evil", "a/../../evil", "a//b"))
-async def test_extract_tarfile_illegal_member(context, name):
-    from_ = os.path.join(context.config["work_dir"], "evil.tar.gz")
-    tmp_dir = os.path.join(context.config["work_dir"], "untarred")
-    make_tarfile(from_, [name])
-    with pytest.raises(SigningScriptError):
-        await sign._extract_tarfile(context, from_, "gz", tmp_dir=tmp_dir)
-
-
-@pytest.mark.asyncio
-async def test_extract_zipfile_records_extracted_paths(context):
-    """An absolute member name must never be recorded as a path outside of tmp_dir."""
-    outside = os.path.join(context.config["work_dir"], "outside.txt")
-    with open(outside, "w") as fh:
-        fh.write("do not repack me")
-    from_ = os.path.join(context.config["work_dir"], "evil.zip")
-    tmp_dir = os.path.join(context.config["work_dir"], "unzipped")
-    make_zipfile(from_, ["ok", outside])
-
-    with pytest.raises(SigningScriptError):
-        await sign._extract_zipfile(context, from_, tmp_dir=tmp_dir)
-
-    # The file outside of tmp_dir is untouched, and nothing was recorded for it.
-    with open(outside) as fh:
-        assert fh.read() == "do not repack me"
-
-
-@pytest.mark.asyncio
-async def test_create_zipfile_refuses_path_outside_tmp_dir(context):
-    """Even if a path outside of tmp_dir is handed to us, don't read it into the archive."""
-    outside = os.path.join(context.config["work_dir"], "outside.txt")
-    with open(outside, "w") as fh:
-        fh.write("do not repack me")
-    tmp_dir = os.path.join(context.config["work_dir"], "unzipped")
-    makedirs(tmp_dir)
-    inside = os.path.join(tmp_dir, "a")
-    with open(inside, "w") as fh:
-        fh.write("fine")
-    to = os.path.join(context.config["work_dir"], "repacked.zip")
-
-    with pytest.raises(SigningScriptError):
-        await sign._create_zipfile(context, to, [inside, outside], tmp_dir=tmp_dir)
-
-    assert "do not repack me" not in open(to, "rb").read().decode("latin-1")
-
-
-@pytest.mark.asyncio
-async def test_create_tarfile_refuses_path_outside_tmp_dir(context):
-    outside = os.path.join(context.config["work_dir"], "outside.txt")
-    with open(outside, "w") as fh:
-        fh.write("do not repack me")
-    tmp_dir = os.path.join(context.config["work_dir"], "untarred")
-    makedirs(tmp_dir)
-    to = os.path.join(context.config["work_dir"], "repacked.tar.gz")
-
-    with pytest.raises(SigningScriptError):
-        await sign._create_tarfile(context, to, [outside], "gz", tmp_dir=tmp_dir)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "names,expected_files",
-    (
-        # explicit directory entries and nested dirs
-        (["top/", "top/sub/", "top/sub/f", "top/g"], ["top", "top/sub", "top/sub/f", "top/g"]),
-        # no directory entries at all
-        (["a", "b/c/d"], ["a", "b/c/d"]),
-    ),
-)
-async def test_extract_and_create_zipfile_roundtrip(context, names, expected_files):
-    from_ = os.path.join(context.config["work_dir"], "good.zip")
-    tmp_dir = os.path.join(context.config["work_dir"], "unzipped")
-    make_zipfile(from_, names)
-
-    extracted = await sign._extract_zipfile(context, from_, tmp_dir=tmp_dir)
-    assert extracted == [os.path.normpath(os.path.join(tmp_dir, f)) for f in expected_files]
-    for path in extracted:
-        assert os.path.exists(path)
-
-    to = os.path.join(context.config["work_dir"], "repacked.zip")
-    await sign._create_zipfile(context, to, extracted, tmp_dir=tmp_dir, mode="w")
-    assert sorted(await sign._get_zipfile_files(to)) == sorted(names)
-
-
-@pytest.mark.asyncio
-async def test_extract_and_create_tarfile_roundtrip(context):
-    names = ["./", "./top/", "./top/sub/", "./top/sub/f", "./top/g"]
-    from_ = os.path.join(context.config["work_dir"], "good.tar.gz")
-    tmp_dir = os.path.join(context.config["work_dir"], "untarred")
-    make_tarfile(from_, names)
-
-    extracted = await sign._extract_tarfile(context, from_, "gz", tmp_dir=tmp_dir)
-    # only regular files are returned
-    assert extracted == [os.path.join(tmp_dir, f) for f in ("./top/sub/f", "./top/g")]
-
-    to = os.path.join(context.config["work_dir"], "repacked.tar.gz")
-    await sign._create_tarfile(context, to, extracted, "gz", tmp_dir=tmp_dir)
-    assert sorted(await sign._get_tarfile_files(to, "gz")) == ["top/g", "top/sub/f"]
+    once = sign._update_precomplete_contents(context, b'remove "a/libclearkey.dylib"\nremove "a/unrelated"\n')
+    assert sign._update_precomplete_contents(context, once) == once
 
 
 @pytest.mark.asyncio
@@ -1104,88 +1074,6 @@ async def test_signing_refuses_absolute_member_names(context, mocker, tmp_path, 
     assert sorted(os.listdir(host_dir)) == [os.path.basename(host_file)]
     with open(archive, "rb") as fh:
         assert fh.read() == archive_contents
-
-
-@pytest.mark.asyncio
-async def test_zipfile_append_write(context):
-    top_dir = os.path.dirname(os.path.dirname(__file__))
-    rel_files = ["tests/test_script.py", "tests/test_sign.py"]
-    abs_files = [os.path.join(top_dir, f) for f in rel_files]
-    full_rel_files = ["a", "b", "c/", "c/d", "c/e/", "c/e/f"] + rel_files
-    to = os.path.join(context.config["work_dir"], "test.zip")
-
-    # mode='w' -- zipfile should only have these two files
-    shutil.copyfile(os.path.join(TEST_DATA_DIR, "test.zip"), to)
-    await sign._create_zipfile(context, to, abs_files, tmp_dir=top_dir, mode="w")
-    assert sorted(await sign._get_zipfile_files(to)) == rel_files
-
-    # mode='a' -- zipfile should have previous files + new files
-    shutil.copyfile(os.path.join(TEST_DATA_DIR, "test.zip"), to)
-    await sign._create_zipfile(context, to, abs_files, tmp_dir=top_dir, mode="a")
-    assert sorted(await sign._get_zipfile_files(to)) == full_rel_files
-
-
-# tarfile {{{1
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "path,compression",
-    (
-        (os.path.join(TEST_DATA_DIR, "test.tar.bz2"), "bz2"),
-        (os.path.join(TEST_DATA_DIR, "test.tar.gz"), "gz"),
-        (os.path.join(TEST_DATA_DIR, "test.tar.xz"), "xz"),
-    ),
-)
-async def test_get_tarfile_files(path, compression):
-    assert sorted(await sign._get_tarfile_files(path, compression)) == ["./a", "./b", "./c/d", "./c/e/f"]
-
-
-@pytest.mark.parametrize(
-    "compression,expected,raises",
-    (
-        (".gz", "gz", False),
-        ("bz2", "bz2", False),
-        (".xz", "xz", False),
-        ("superstrong_compression!!!", None, True),
-    ),
-)
-def test_get_tarfile_compression(compression, expected, raises):
-    if raises:
-        with pytest.raises(SigningScriptError):
-            sign._get_tarfile_compression(compression)
-    else:
-        assert sign._get_tarfile_compression(compression) == expected
-
-
-@pytest.mark.asyncio
-async def test_working_tarfile(context):
-    await helper_archive(context, "foo.tar.gz", sign._create_tarfile, sign._extract_tarfile, "gz")
-
-
-@pytest.mark.asyncio
-async def test_bad_create_tarfile(context, mocker):
-    mocker.patch.object(tarfile, "open", new=context_die)
-    with pytest.raises(SigningScriptError):
-        await sign._create_tarfile(context, "foo.tar.gz", [], ".bz2")
-
-
-@pytest.mark.asyncio
-async def test_bad_extract_tarfile(context, mocker):
-    mocker.patch.object(tarfile, "open", new=context_die)
-    with pytest.raises(SigningScriptError):
-        await sign._extract_tarfile(context, "foo.tar.gz", "gz")
-
-
-@pytest.mark.asyncio
-async def test_tarfile_append_write(context):
-    top_dir = os.path.dirname(os.path.dirname(__file__))
-    rel_files = ["tests/test_script.py", "tests/test_sign.py"]
-    abs_files = [os.path.join(top_dir, f) for f in rel_files]
-    to = os.path.join(context.config["work_dir"], "test.tar.bz2")
-
-    # mode='w' -- tarfile should only have these two files
-    shutil.copyfile(os.path.join(TEST_DATA_DIR, "test.tar.bz2"), to)
-    await sign._create_tarfile(context, to, abs_files, "bz2", tmp_dir=top_dir)
-    assert sorted(await sign._get_tarfile_files(to, "bz2")) == rel_files
 
 
 def test_signreq_task_keyid():
@@ -1300,7 +1188,21 @@ async def test_gpg_autograph(context, mocker, tmp_path):
         result = await sign.sign_gpg_with_autograph(context, tmp, "gpg")
 
 
-# sign_omnija {{{1  -- 537
+# sign_omnija {{{1
+def fake_omnija_signer(calls):
+    """Return a fake `sign_omnija_with_autograph`, recording its calls in `calls`."""
+
+    async def fake(context, from_, fmt):
+        with open(from_, "rb") as fh:
+            data = fh.read()
+        calls.append({"from": from_, "contents": data, "fmt": fmt})
+        with open(from_, "wb") as fh:
+            fh.write(b"signed " + data)
+        return from_
+
+    return fake
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "filename,raises,nofiles",
@@ -1309,45 +1211,163 @@ async def test_gpg_autograph(context, mocker, tmp_path):
         ("foo.dmg", True, False),
         ("foo.zip", False, False),
         ("foo.tar.bz2", False, False),
+        ("foo.tar.gz", False, False),
+        ("foo.tar.xz", False, False),
         ("foo.zip", False, True),
         ("foo.tar.bz2", False, True),
     ),
 )
 async def test_sign_omnija(context, mocker, filename, raises, nofiles):
     fmt = "autograph_omnija"
-    files = ["isdir/omni.ja", "firefox/omni.ja", "firefox/browser/omni.ja", "z/blah", "ignore"]
+    files = ["isdir/omni.ja/", "firefox/omni.ja", "firefox/browser/omni.ja", "z/blah", "ignore"]
     if nofiles:
         # Don't have any omni.ja
         files = ["z/blah", "ignore"]
-
-    async def fake_filelist(*args, **kwargs):
-        return files
-
-    async def fake_unzip(_, f, **kwargs):
-        assert f.endswith(".zip")
-        return files
-
-    async def fake_untar(_, f, comp, **kwargs):
-        assert f.endswith(".tar.{}".format(comp.lstrip(".")))
-        return files
-
-    def fake_isfile(path):
-        return "isdir" not in path
-
-    mocker.patch.object(sign, "_get_tarfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_tarfile", new=fake_untar)
-    mocker.patch.object(sign, "_get_zipfile_files", new=fake_filelist)
-    mocker.patch.object(sign, "_extract_zipfile", new=fake_unzip)
-    mocker.patch.object(sign, "sign_omnija_with_autograph", new=noop_async)
-    mocker.patch.object(sign, "_create_tarfile", new=noop_async)
-    mocker.patch.object(sign, "_create_zipfile", new=noop_async)
-    mocker.patch.object(os.path, "isfile", new=fake_isfile)
+    path = os.path.join(context.config["work_dir"], filename)
+    if filename.endswith(".zip"):
+        make_zipfile(path, files, contents=b"contents")
+    elif ".tar." in filename:
+        make_test_tarfile(path, [(f, "dir", None, 0o755) if f.endswith("/") else (f, "file", b"contents", 0o644) for f in files])
+    calls = []
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_omnija_signer(calls))
 
     if raises:
         with pytest.raises(SigningScriptError):
-            await sign.sign_omnija(context, filename, fmt)
+            await sign.sign_omnija(context, path, fmt)
+        return
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    assert await sign.sign_omnija(context, path, fmt) == path
+    assert_signed_in_tmp_dir(context, calls)
+    if nofiles:
+        assert calls == []
+        with open(path, "rb") as fh:
+            assert fh.read() == orig_contents
+        return
+    assert len(calls) == 2
+    assert all(call["fmt"] == fmt for call in calls)
+    if filename.endswith(".zip"):
+        contents = {info.filename: data for info, data in read_test_zipfile(path)}
     else:
-        await sign.sign_omnija(context, filename, fmt)
+        contents = {member.name: data for member, data in read_test_tarfile(path)}
+    assert contents["firefox/omni.ja"] == contents["firefox/browser/omni.ja"] == b"signed contents"
+    assert contents["z/blah"] == b"contents"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compression", ("gz", "bz2", "xz"))
+async def test_sign_omnija_tar_output(context, mocker, compression):
+    """Check the members and metadata of the signed tarball."""
+    entries = [
+        ("./", "dir", None, 0o755),
+        ("./firefox/", "dir", None, 0o755),
+        ("./firefox/omni.ja", "file", b"omni", 0o666),
+        ("./firefox/firefox", "file", b"firefox", 0o4755),
+        ("./firefox/browser/", "dir", None, 0o755),
+        ("./firefox/browser/omni.ja", "file", b"browser omni", 0o600),
+        ("./firefox/link.ja", "symlink", "omni.ja", 0o777),
+        ("./firefox/dirlink", "symlink", "browser", 0o777),
+        # a symlink called omni.ja is repacked as it is, and doesn't sign the file it points to
+        ("./firefox/other/omni.ja", "symlink", "../real.ja", 0o777),
+        ("./firefox/real.ja", "file", b"real", 0o644),
+    ]
+    path = make_test_tarfile(os.path.join(context.config["work_dir"], f"target.tar.{compression}"), entries)
+    calls = []
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_omnija_signer(calls))
+    start = time.time()
+
+    assert await sign.sign_omnija(context, path, "autograph_omnija") == path
+
+    assert_signed_in_tmp_dir(context, calls)
+    assert sorted(call["contents"] for call in calls) == [b"browser omni", b"omni"]
+    # name, type, mode, linkname, contents, whether the mtime is new
+    expected = [
+        ("firefox/omni.ja", tarfile.REGTYPE, 0o644, "", b"signed omni", True),
+        ("firefox/firefox", tarfile.REGTYPE, 0o755, "", b"firefox", False),
+        ("firefox/browser/omni.ja", tarfile.REGTYPE, 0o600, "", b"signed browser omni", True),
+        ("firefox/link.ja", tarfile.SYMTYPE, 0o777, "omni.ja", None, True),
+        ("firefox/other/omni.ja", tarfile.SYMTYPE, 0o777, "../real.ja", None, True),
+        ("firefox/real.ja", tarfile.REGTYPE, 0o644, "", b"real", False),
+    ]
+    members = read_test_tarfile(path)
+    assert [(m.name, m.type, m.mode, m.linkname, data) for m, data in members] == [e[:5] for e in expected]
+    for (member, _), (*_, new_mtime) in zip(members, expected):
+        assert (member.uid, member.gid, member.uname, member.gname) == (0, 0, "", "")
+        if new_mtime:
+            assert member.mtime >= int(start)
+        else:
+            assert member.mtime == ARCHIVE_MTIME
+
+
+@pytest.mark.asyncio
+async def test_sign_omnija_zip_output(context, mocker):
+    """Check the members and metadata of the signed zipfile."""
+    entries = [
+        ("firefox/", b"", 0o40755, zipfile.ZIP_STORED),
+        ("firefox/omni.ja", b"omni" * 100, 0o100755, zipfile.ZIP_STORED),
+        ("./firefox/firefox.exe", b"firefox", 0o100755, zipfile.ZIP_DEFLATED),
+        ("firefox/browser/omni.ja", b"browser omni", 0o100644, zipfile.ZIP_DEFLATED),
+    ]
+    path = make_test_zipfile(os.path.join(context.config["work_dir"], "target.zip"), entries)
+    calls = []
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_omnija_signer(calls))
+    start = time.localtime(time.time() - 2)[:6]
+
+    assert await sign.sign_omnija(context, path, "autograph_omnija") == path
+
+    assert_signed_in_tmp_dir(context, calls)
+    umask = get_umask()
+    file_attr = (0o100000 | (0o666 & ~umask)) << 16
+    dir_attr = (0o40000 | (0o777 & ~umask)) << 16 | 0x10
+    infos = read_test_zipfile(path)
+    assert [(info.filename, data) for info, data in infos] == [
+        ("firefox/", b""),
+        ("firefox/omni.ja", b"signed " + b"omni" * 100),
+        ("firefox/firefox.exe", b"firefox"),
+        ("firefox/browser/omni.ja", b"signed browser omni"),
+    ]
+    for info, _ in infos:
+        assert info.date_time >= start
+        if info.is_dir():
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_STORED, dir_attr)
+        else:
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_DEFLATED, file_attr)
+
+
+@pytest.mark.asyncio
+async def test_sign_omnija_tar_skips_symlinks(context, mocker):
+    """A symlink called omni.ja is repacked as it is: the file it points at is only signed for its own name."""
+    path = _make_tarball_with_symlink(
+        os.path.join(context.config["work_dir"], "target.tar.gz"),
+        [
+            ("a/omni.ja", b"omni"),
+            ("b/omni.ja", None, "../a/omni.ja"),
+            ("c/real.ja", b"real"),
+            ("d/omni.ja", None, "../c/real.ja"),
+        ],
+    )
+    signed = []
+
+    async def fake_sign(context, from_, fmt):
+        with open(from_, "rb") as fh:
+            data = fh.read()
+        signed.append(data)
+        with open(from_, "wb") as fh:
+            fh.write(b"signed " + data)
+
+    mocker.patch.object(sign, "sign_omnija_with_autograph", new=fake_sign)
+
+    await sign.sign_omnija(context, path, "autograph_omnija")
+
+    assert signed == [b"omni"]
+    with tarfile.open(path) as t:
+        members = {m.name: (m.type, m.linkname, t.extractfile(m).read() if m.isreg() else None) for m in t}
+    assert members == {
+        "a/omni.ja": (tarfile.REGTYPE, "", b"signed omni"),
+        "b/omni.ja": (tarfile.SYMTYPE, "../a/omni.ja", None),
+        "c/real.ja": (tarfile.REGTYPE, "", b"real"),
+        "d/omni.ja": (tarfile.SYMTYPE, "../c/real.ja", None),
+    }
 
 
 # _get_omnija_signing_files {{{1  -- 621
@@ -1490,8 +1510,13 @@ async def test_authenticode_sign_zip(tmpdir, mocker, context, fmt, use_comment):
     test_file = os.path.join(tmpdir, "windows.zip")
     shutil.copyfile(os.path.join(TEST_DATA_DIR, "windows.zip"), test_file)
 
+    with zipfile.ZipFile(test_file) as z:
+        orig_contents = {name: z.read(name) for name in z.namelist()}
+
     async def mocked_autograph(context, from_, fmt, keyid):
         return b""
+
+    signed = []
 
     async def mocked_winsign(infile, outfile, digest_algo, certs, signer, cafile, comment=None, **kwargs):
         if infile.endswith(".msi") and use_comment:
@@ -1499,12 +1524,15 @@ async def test_authenticode_sign_zip(tmpdir, mocker, context, fmt, use_comment):
         else:
             assert comment is None
         await signer("", "")
-        shutil.copyfile(infile, outfile)
+        with open(infile, "rb") as fh:
+            signed.append((infile, fh.read()))
+        with open(outfile, "wb") as fh:
+            fh.write(b"signed")
         return True
 
     def mocked_issigned(filename):
-        if filename.endswith("signed.exe"):
-            return True
+        with open(filename, "rb") as fh:
+            return fh.read() == orig_contents["signed.exe"]
 
     mocker.patch.object(sign, "retry_async", new=fake_retry_async)
     mocker.patch.object(winsign.sign, "sign_file", mocked_winsign)
@@ -1513,7 +1541,81 @@ async def test_authenticode_sign_zip(tmpdir, mocker, context, fmt, use_comment):
 
     result = await sign.sign_authenticode(context, test_file, fmt, authenticode_comment=comment)
     assert result == test_file
-    assert os.path.exists(result)
+    # The files to sign are written to temp files that keep their extension
+    assert sorted((os.path.splitext(infile)[1], contents) for infile, contents in signed) == [
+        (".exe", orig_contents["helper.exe"]),
+        (".msi", orig_contents["unsigned.msi"]),
+    ]
+    for infile, _ in signed:
+        assert os.path.dirname(os.path.dirname(infile)) == context.config["work_dir"]
+        assert re.fullmatch(r"member\d+\.(exe|msi)", os.path.basename(infile))
+    assert [(info.filename, data) for info, data in read_test_zipfile(result)] == [
+        ("helper.exe", b"signed"),
+        ("unsigned.msi", b"signed"),
+        ("signed.exe", orig_contents["signed.exe"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_authenticode_sign_zip_output(context, mocker):
+    """Check the members and metadata of the signed zipfile."""
+    entries = [
+        ("firefox/", b"", 0o40755, zipfile.ZIP_STORED),
+        ("./firefox/firefox.exe", b"firefox", 0o100755, zipfile.ZIP_STORED),
+        ("firefox/xul.dll", b"xul", 0o100644, zipfile.ZIP_DEFLATED),
+        ("firefox/msvcp140.dll", b"msvc", 0o100644, zipfile.ZIP_DEFLATED),
+        ("firefox/omni.ja", b"omni", 0o100644, zipfile.ZIP_STORED),
+        ("firefox/empty/", b"", 0o40700, zipfile.ZIP_STORED),
+    ]
+    path = make_test_zipfile(os.path.join(context.config["work_dir"], "target.zip"), entries)
+    calls = []
+
+    async def fake_sign_authenticode_file(context, orig_path, fmt, *, authenticode_comment=None):
+        with open(orig_path, "rb") as fh:
+            data = fh.read()
+        calls.append({"from": orig_path, "contents": data, "comment": authenticode_comment})
+        with open(orig_path + "-new", "wb") as fh:
+            fh.write(b"signed " + data)
+        os.rename(orig_path + "-new", orig_path)
+        return True
+
+    mocker.patch.object(sign, "sign_authenticode_file", new=fake_sign_authenticode_file)
+    start = time.localtime(time.time() - 2)[:6]
+
+    assert await sign.sign_authenticode(context, path, "autograph_authenticode_sha2", authenticode_comment="comment") == path
+
+    assert sorted(call["contents"] for call in calls) == [b"firefox", b"xul"]
+    assert all(call["comment"] == "comment" for call in calls)
+    umask = get_umask()
+    file_attr = (0o100000 | (0o666 & ~umask)) << 16
+    dir_attr = (0o40000 | (0o777 & ~umask)) << 16 | 0x10
+    infos = read_test_zipfile(path)
+    assert [(info.filename, data) for info, data in infos] == [
+        ("firefox/", b""),
+        ("firefox/firefox.exe", b"signed firefox"),
+        ("firefox/xul.dll", b"signed xul"),
+        ("firefox/msvcp140.dll", b"msvc"),
+        ("firefox/omni.ja", b"omni"),
+        ("firefox/empty/", b""),
+    ]
+    for info, _ in infos:
+        assert info.date_time >= start
+        if info.is_dir():
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_STORED, dir_attr)
+        else:
+            assert (info.compress_type, info.external_attr) == (zipfile.ZIP_DEFLATED, file_attr)
+
+
+@pytest.mark.asyncio
+async def test_authenticode_sign_zip_refuses_nothing_to_sign(context, mocker):
+    path = make_test_zipfile(os.path.join(context.config["work_dir"], "target.zip"), [("msvcp140.dll", b"msvc", 0o100644, zipfile.ZIP_DEFLATED)])
+    with open(path, "rb") as fh:
+        orig_contents = fh.read()
+    mocker.patch.object(sign, "sign_authenticode_file", new=die)
+    with pytest.raises(SigningScriptError):
+        await sign.sign_authenticode(context, path, "autograph_authenticode_sha2")
+    with open(path, "rb") as fh:
+        assert fh.read() == orig_contents
 
 
 @pytest.mark.asyncio
@@ -1721,7 +1823,8 @@ async def test_authenticode_sign_single_file(tmpdir, mocker, context):
     context.config["authenticode_timestamp_style"] = None
     context.config["authenticode_timestamp_url"] = None
 
-    await sign._extract_zipfile(context, os.path.join(TEST_DATA_DIR, "windows.zip"), tmp_dir=tmpdir)
+    with zipfile.ZipFile(os.path.join(TEST_DATA_DIR, "windows.zip")) as z:
+        z.extractall(tmpdir)
     test_file = os.path.join(tmpdir, "helper.exe")
 
     async def mocked_autograph(context, from_, fmt, keyid):
@@ -1754,7 +1857,8 @@ async def test_authenticode_sign_keyids(tmpdir, mocker, context, keyid):
     context.config["authenticode_timestamp_style"] = None
     context.config["authenticode_timestamp_url"] = None
 
-    await sign._extract_zipfile(context, os.path.join(TEST_DATA_DIR, "windows.zip"), tmp_dir=tmpdir)
+    with zipfile.ZipFile(os.path.join(TEST_DATA_DIR, "windows.zip")) as z:
+        z.extractall(tmpdir)
     test_file = os.path.join(tmpdir, "helper.exe")
 
     async def mocked_autograph(context, from_, fmt, k_id):
@@ -1792,7 +1896,8 @@ async def test_authenticode_sign_ev(tmpdir, mocker, context, keyid):
     context.config["authenticode_timestamp_style"] = None
     context.config["authenticode_timestamp_url"] = None
 
-    await sign._extract_zipfile(context, os.path.join(TEST_DATA_DIR, "windows.zip"), tmp_dir=tmpdir)
+    with zipfile.ZipFile(os.path.join(TEST_DATA_DIR, "windows.zip")) as z:
+        z.extractall(tmpdir)
     test_file = os.path.join(tmpdir, "helper.exe")
 
     async def mocked_autograph(context, from_, fmt, k_id):

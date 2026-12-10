@@ -5,35 +5,42 @@ import asyncio
 import base64
 import difflib
 import fnmatch
-import glob
 import hashlib
 import json
 import logging
-import lzma
 import os
 import pathlib
 import re
-import resource
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
-import time
 import zipfile
-from functools import wraps
-from io import BytesIO
+from io import BytesIO, TextIOWrapper
 
 import mohawk
 import winsign.sign
 from mardor.reader import MarReader
 from mardor.writer import add_signature_block
-from scriptworker.utils import get_single_item_from_sequence, makedirs, raise_future_exceptions, retry_async, rm
+from scriptworker.utils import get_single_item_from_sequence, raise_future_exceptions, retry_async
 from winsign.crypto import load_pem_certs
 
 from signingscript import task, utils
+from signingscript.archive import (
+    _create_tarfile,
+    _create_zipfile,
+    _extract_tarfile,
+    _extract_tarfile_members,
+    _extract_zipfile_members,
+    _get_tarfile_compression,
+    _get_tarfile_listing,
+    _get_zipfile_listing,
+    _repack_tarfile,
+    _repack_zipfile,
+)
 from signingscript.exceptions import SigningScriptError
 from signingscript.rcodesign import RCodesignError, rcodesign_notarize, rcodesign_notary_wait, rcodesign_staple
+from signingscript.utils import time_async_function, time_function
 
 log = logging.getLogger(__name__)
 
@@ -99,43 +106,6 @@ _DEFAULT_MAR_VERIFY_KEYS = {
 
 # Langpacks expect the following re to match for addon id
 LANGPACK_RE = re.compile(r"^langpack-[a-zA-Z]+(?:-[a-zA-Z]+){0,2}@(?:firefox|devedition).mozilla.org$")
-
-
-def get_rss():
-    """Return the maximum resident set size for this process."""
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-
-
-def time_async_function(f):
-    """Time an async function."""
-
-    @wraps(f)
-    async def wrapped(*args, **kwargs):
-        start = time.time()
-        start_rss = get_rss()
-        try:
-            return await f(*args, **kwargs)
-        finally:
-            rss = get_rss()
-            log.debug("%s took %.2fs; RSS:%s (%+d)", f.__name__, time.time() - start, rss, rss - start_rss)
-
-    return wrapped
-
-
-def time_function(f):
-    """Time a sync function."""
-
-    @wraps(f)
-    def wrapped(*args, **kwargs):
-        start = time.time()
-        start_rss = get_rss()
-        try:
-            return f(*args, **kwargs)
-        finally:
-            rss = get_rss()
-            log.debug("%s took %.2fs; RSS:%s (%+d)", f.__name__, time.time() - start, rss, rss - start_rss)
-
-    return wrapped
 
 
 # get_autograph_config {{{1
@@ -275,10 +245,14 @@ async def sign_widevine(context, orig_path, fmt, *, widevine_extra_blessed=None,
 async def sign_widevine_zip(context, orig_path, fmt, extra_blessed=None):
     """Sign the internals of a zipfile with the widevine key.
 
-    Extract the files to sign (see `_WIDEVINE_BLESSED_FILENAMES` and
+    Sign a handful of files (see `_WIDEVINE_BLESSED_FILENAMES` and
     `_WIDEVINE_UNBLESSED_FILENAMES), skipping already-signed files.
     The blessed files should be signed with the `widevine_blessed` format.
-    Then append the sigfiles to the zipfile.
+    Then rewrite the zipfile, adding each sigfile right after the file it
+    signs and updating `precomplete`.
+
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original zipfile.
 
     Args:
         context (Context): the signing context
@@ -294,27 +268,31 @@ async def sign_widevine_zip(context, orig_path, fmt, extra_blessed=None):
     # rather than immediately after `sign_widevine`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="wvzip", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_zipfile_files(orig_path)
-    files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+    listing = _get_zipfile_listing(orig_path)
+    files_to_sign = _get_widevine_signing_files(list(listing.regular.values()), extra_blessed)
     log.debug("Widevine files to sign: %s", files_to_sign)
     if files_to_sign:
-        # Extract all files so we can create `precomplete` with the full
-        # file list
-        all_files = await _extract_zipfile(context, orig_path, tmp_dir=tmp_dir)
-        files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+        precomplete_index = _get_precomplete_member(orig_path, listing)
+        to_extract = {}
+        additions = {}
+        for name in files_to_sign:
+            index = listing.indexes[name]
+            sig_name = f"{name}.sig"
+            listing.check_new_name(sig_name)
+            to_extract[index] = os.path.join(tmp_dir, f"member{index}")
+            additions[index] = [(sig_name, f"{to_extract[index]}.sig")]
+        contents = _extract_zipfile_members(orig_path, listing, to_extract, in_memory={precomplete_index})
         tasks = []
         # Sign the appropriate inner files
-        for from_, blessed in files_to_sign.items():
-            to = f"{from_}.sig"
-            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, from_, blessed, fmt, to=to)))
-            all_files.append(to)
+        for name, blessed in files_to_sign.items():
+            index = listing.indexes[name]
+            to = additions[index][0][1]
+            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, to_extract[index], blessed, fmt, to=to)))
         await raise_future_exceptions(tasks)
-        remove_extra_files(tmp_dir, all_files)
         # Update the `precomplete` file, which is used for cleanup before
         # applying a complete mar.
-        _update_precomplete(context, tmp_dir)
-        await _create_zipfile(context, orig_path, all_files, mode="w", tmp_dir=tmp_dir)
+        precomplete = _update_precomplete_contents(context, contents[precomplete_index])
+        _repack_zipfile(orig_path, listing, tmp_dir, replacements={precomplete_index: precomplete}, additions=additions)
     return orig_path
 
 
@@ -323,13 +301,15 @@ async def sign_widevine_zip(context, orig_path, fmt, extra_blessed=None):
 async def sign_widevine_tar(context, orig_path, fmt, extra_blessed=None):
     """Sign the internals of a tarfile with the widevine key.
 
-    Extract the entire tarball, but only sign a handful of files (see
-    `_WIDEVINE_BLESSED_FILENAMES` and `_WIDEVINE_UNBLESSED_FILENAMES).
+    Only sign a handful of files (see `_WIDEVINE_BLESSED_FILENAMES` and
+    `_WIDEVINE_UNBLESSED_FILENAMES).
     The blessed files should be signed with the `widevine_blessed` format.
-    Then recreate the tarball.
+    Then rewrite the tarball, adding each sigfile right after the file it
+    signs and updating `precomplete`.
 
-    Ideally we would be able to append the sigfiles to the original tarball,
-    but that's not possible with compressed tarballs.
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original tarball. See `_repack_tarfile` for what the
+    new tarball contains.
 
     Args:
         context (Context): the signing context
@@ -342,37 +322,39 @@ async def sign_widevine_tar(context, orig_path, fmt, extra_blessed=None):
 
     """
     _, compression = os.path.splitext(orig_path)
+    compression = _get_tarfile_compression(compression)
     # This will get cleaned up when we nuke `work_dir`. Clean up at that point
     # rather than immediately after `sign_widevine`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="wvtar", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_tarfile_files(orig_path, compression)
-    files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+    listing = _get_tarfile_listing(orig_path, compression)
+    # Only regular files are signed: symlinks are repacked as they are
+    files_to_sign = _get_widevine_signing_files(list(listing.regular.values()), extra_blessed)
     log.debug("Widevine files to sign: %s", files_to_sign)
     if files_to_sign:
-        # Extract all files so we can create `precomplete` with the full
-        # file list
-        all_files = await _extract_tarfile(context, orig_path, compression, tmp_dir=tmp_dir)
-        files_to_sign = _get_widevine_signing_files(all_files, extra_blessed)
+        precomplete_index = _get_precomplete_member(orig_path, listing)
+        to_extract = {}
+        additions = {}
+        for name in files_to_sign:
+            index = listing.indexes[name]
+            # Move the sig location on mac. This should be noop on linux.
+            sig_name = _get_mac_sigpath(name)
+            listing.check_new_name(sig_name)
+            log.debug("Adding %s to the sigfile paths...", sig_name)
+            to_extract[index] = os.path.join(tmp_dir, f"member{index}")
+            additions[index] = [(sig_name, f"{to_extract[index]}.sig")]
+        contents = _extract_tarfile_members(orig_path, compression, to_extract, in_memory={precomplete_index})
         tasks = []
         # Sign the appropriate inner files
-        for from_, blessed in files_to_sign.items():
-            # Don't try to sign directories
-            if not os.path.isfile(from_):
-                continue
-            # Move the sig location on mac. This should be noop on linux.
-            to = _get_mac_sigpath(from_)
-            log.debug("Adding %s to the sigfile paths...", to)
-            makedirs(os.path.dirname(to))
-            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, from_, blessed, fmt, to=to)))
-            all_files.append(to)
+        for name, blessed in files_to_sign.items():
+            index = listing.indexes[name]
+            to = additions[index][0][1]
+            tasks.append(asyncio.ensure_future(sign_widevine_with_autograph(context, to_extract[index], blessed, fmt, to=to)))
         await raise_future_exceptions(tasks)
-        remove_extra_files(tmp_dir, all_files)
         # Update the `precomplete` file, which is used for cleanup before
         # applying a complete mar.
-        _update_precomplete(context, tmp_dir)
-        await _create_tarfile(context, orig_path, all_files, compression, tmp_dir=tmp_dir)
+        precomplete = _update_precomplete_contents(context, contents[precomplete_index])
+        _repack_tarfile(orig_path, compression, listing, tmp_dir, replacements={precomplete_index: precomplete}, additions=additions)
     return orig_path
 
 
@@ -410,8 +392,11 @@ async def sign_omnija_zip(context, orig_path, fmt):
     """Sign the internals of a zipfile with the omnija key for all omni.ja files.
 
     Extract the files to sign, then sign them with autograph, recreating the omni.ja
-    from the original to preserve performance tweeks but adding signing info,
-    Then append the sigfiles to the zipfile.
+    from the original to preserve performance tweaks but adding signing info.
+    Then rewrite the zipfile with the signed files.
+
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original zipfile.
 
     Args:
         context (Context): the signing context
@@ -426,19 +411,18 @@ async def sign_omnija_zip(context, orig_path, fmt):
     # rather than immediately after `sign_omnija`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="ojzip", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_zipfile_files(orig_path)
-    files_to_sign = _get_omnija_signing_files(all_files)
+    listing = _get_zipfile_listing(orig_path)
+    files_to_sign = _get_omnija_signing_files(list(listing.regular.values()))
     log.debug("Omnija files to sign: %s", files_to_sign)
     if files_to_sign:
-        all_files = await _extract_zipfile(context, orig_path, tmp_dir=tmp_dir)
-        files_to_sign = _get_omnija_signing_files(all_files)
+        to_extract = {listing.indexes[name]: os.path.join(tmp_dir, f"member{listing.indexes[name]}") for name in files_to_sign}
+        _extract_zipfile_members(orig_path, listing, to_extract)
         tasks = []
         # Sign the appropriate inner files
-        for from_, _ in files_to_sign.items():
+        for from_ in to_extract.values():
             tasks.append(asyncio.ensure_future(sign_omnija_with_autograph(context, from_, fmt)))
         await raise_future_exceptions(tasks)
-        await _create_zipfile(context, orig_path, all_files, mode="w", tmp_dir=tmp_dir)
+        _repack_zipfile(orig_path, listing, tmp_dir, replacements=to_extract)
     return orig_path
 
 
@@ -448,8 +432,11 @@ async def sign_omnija_tar(context, orig_path, fmt):
     """Sign the internals of a tarfile with the omnija key for all omni.ja files.
 
     Extract the files to sign, then sign them with autograph, recreating the omni.ja
-    from the original to preserve performance tweeks but adding signing info.
-    Then recreate the tarball.
+    from the original to preserve performance tweaks but adding signing info.
+    Then rewrite the tarball with the signed files.
+
+    Only the files to sign are written to disk; everything else is copied
+    straight from the original tarball, as in `sign_widevine_tar`.
 
     Args:
         context (Context): the signing context
@@ -461,28 +448,24 @@ async def sign_omnija_tar(context, orig_path, fmt):
 
     """
     _, compression = os.path.splitext(orig_path)
+    compression = _get_tarfile_compression(compression)
     # This will get cleaned up when we nuke `work_dir`. Clean up at that point
     # rather than immediately after `sign_widevine`, to optimize task runtime
     # speed over disk space.
     tmp_dir = tempfile.mkdtemp(prefix="ojtar", dir=context.config["work_dir"])
-    # Get file list
-    all_files = await _get_tarfile_files(orig_path, compression)
-    files_to_sign = _get_omnija_signing_files(all_files)
+    listing = _get_tarfile_listing(orig_path, compression)
+    # Only regular files are signed: symlinks are repacked as they are
+    files_to_sign = _get_omnija_signing_files(list(listing.regular.values()))
     log.debug("Omnija files to sign: %s", files_to_sign)
     if files_to_sign:
-        # Extract all files so we can create `precomplete` with the full
-        # file list
-        all_files = await _extract_tarfile(context, orig_path, compression, tmp_dir=tmp_dir)
-        files_to_sign = _get_omnija_signing_files(all_files)
+        to_extract = {listing.indexes[name]: os.path.join(tmp_dir, f"member{listing.indexes[name]}") for name in files_to_sign}
+        _extract_tarfile_members(orig_path, compression, to_extract)
         tasks = []
         # Sign the appropriate inner files
-        for from_, _ in files_to_sign.items():
-            # Don't try to sign directories
-            if not os.path.isfile(from_):
-                continue
+        for from_ in to_extract.values():
             tasks.append(asyncio.ensure_future(sign_omnija_with_autograph(context, from_, fmt)))
         await raise_future_exceptions(tasks)
-        await _create_tarfile(context, orig_path, all_files, compression, tmp_dir=tmp_dir)
+        _repack_tarfile(orig_path, compression, listing, tmp_dir, replacements=to_extract)
     return orig_path
 
 
@@ -611,13 +594,30 @@ def _parse_precomplete_remove(line):
     return path[1:-1]
 
 
-# _update_precomplete {{{1
-def _update_precomplete(context, tmp_dir):
-    """Add `remove` instructions to `precomplete` for the widevine sig files."""
+# _update_precomplete_contents {{{1
+def _read_text_lines(contents):
+    """Return the lines of `contents`, decoded like a file opened in text mode."""
+    return TextIOWrapper(BytesIO(contents)).readlines()
+
+
+def _update_precomplete_contents(context, contents):
+    """Add `remove` instructions for the widevine sig files to a `precomplete` file.
+
+    The diff is published as `public/logs/precomplete.diff`.
+
+    `contents` is decoded and encoded the way `open()` does in text mode, with
+    the default encoding and newline translation.
+
+    Args:
+        context (Context): the signing context
+        contents (bytes): the contents of the `precomplete` file
+
+    Returns:
+        bytes: the new contents of the `precomplete` file
+
+    """
     log.info("Updating `precomplete` file...")
-    precomplete = _ensure_one_precomplete(tmp_dir)
-    with open(precomplete, "r") as fh:
-        before = fh.readlines()
+    before = _read_text_lines(contents)
 
     remove_paths = []
     for line in before:
@@ -627,322 +627,65 @@ def _update_precomplete(context, tmp_dir):
     files_to_sign = _get_widevine_signing_files(remove_paths)
 
     emitted = set()
-    with open(precomplete, "w") as fh:
-        for line in before:
-            fh.write(line)
-            path = _parse_precomplete_remove(line)
-            if path is None or path not in files_to_sign:
-                continue
-            sigfile = _get_mac_sigpath(path)
-            if sigfile in emitted:
-                continue
-            emitted.add(sigfile)
-            fh.write('remove "{}"\n'.format(sigfile))
+    buf = BytesIO()
+    fh = TextIOWrapper(buf)
+    for line in before:
+        fh.write(line)
+        path = _parse_precomplete_remove(line)
+        if path is None or path not in files_to_sign:
+            continue
+        sigfile = _get_mac_sigpath(path)
+        if sigfile in emitted:
+            continue
+        emitted.add(sigfile)
+        fh.write('remove "{}"\n'.format(sigfile))
+    fh.flush()
+    fh.detach()
+    contents = buf.getvalue()
 
-    with open(precomplete, "r") as fh:
-        after = fh.readlines()
+    after = _read_text_lines(contents)
     # Create diff file
     diff_path = os.path.join(context.config["work_dir"], "precomplete.diff")
     with open(diff_path, "w") as fh:
         for line in difflib.ndiff(before, after):
             fh.write(line)
     utils.copy_to_dir(diff_path, context.config["artifact_dir"], target="public/logs/precomplete.diff")
+    return contents
 
 
-# _ensure_one_precomplete {{{1
-def _ensure_one_precomplete(tmp_dir):
-    """Ensure we only have one `precomplete` file in `tmp_dir`."""
-    return get_single_item_from_sequence(
-        glob.glob(os.path.join(tmp_dir, "**", "precomplete"), recursive=True),
+# _get_precomplete_member {{{1
+def _get_precomplete_member(archive, listing):
+    """Return the index of the only `precomplete` file in an archive.
+
+    Members inside hidden directories are ignored.
+
+    Args:
+        archive (str): the path of the archive, for error messages
+        listing (ArchiveListing): the archive members
+
+    Raises:
+        SigningScriptError: if there isn't exactly one `precomplete` member, or
+            if it isn't a regular file.
+
+    Returns:
+        int: the index of the `precomplete` member
+
+    """
+    found = []
+    for index, name in listing.names.items():
+        parts = name.split("/")
+        if parts[-1] == "precomplete" and not any(part.startswith(".") for part in parts[:-1]):
+            found.append(index)
+    index = get_single_item_from_sequence(
+        found,
         condition=lambda _: True,
         ErrorClass=SigningScriptError,
-        no_item_error_message='No `precomplete` file found in "{}"'.format(tmp_dir),
-        too_many_item_error_message='More than one `precomplete` file in "{}"'.format(tmp_dir),
+        no_item_error_message='No `precomplete` file found in "{}"'.format(archive),
+        too_many_item_error_message='More than one `precomplete` file in "{}"'.format(archive),
     )
-
-
-# remove_extra_files {{{1
-def remove_extra_files(top_dir, file_list):
-    """Find any extra files in `top_dir`, given an expected `file_list`.
-
-    Args:
-        top_dir (str): the dir to walk
-        file_list (list): the list of expected files
-
-    Returns:
-        list: the list of extra files
-
-    """
-    all_files = [os.path.realpath(f) for f in glob.glob(os.path.join(top_dir, "**", "*"), recursive=True)]
-    good_files = [os.path.realpath(f) for f in file_list]
-    extra_files = list(set(all_files) - set(good_files))
-    for f in extra_files:
-        if os.path.isfile(f):
-            log.warning("Extra file to clean up: {}".format(f))
-            rm(f)
-    return extra_files
-
-
-# _validate_archive_member_names {{{1
-def _validate_archive_member_names(names):
-    """Ensure every archive member name is a plain relative path.
-
-    Member names are used for bookkeeping as well as for extraction, so refuse
-    anything that could resolve outside of the extraction directory rather than
-    relying on the extractor to silently normalize it (bug 2065193).
-
-    A leading `./` (and a `.` component in general) is allowed: tarballs created
-    with `tar cf <archive> .` name their members that way.
-
-    Args:
-        names (iterable): the archive member names to validate
-
-    Raises:
-        SigningScriptError: if any member name isn't a plain relative path.
-
-    """
-    for name in names:
-        # Directory members are stored with a trailing separator ("foo/"), which
-        # would otherwise split into a trailing empty component. Strip a single
-        # trailing separator so directory members validate like file members.
-        candidate = name[:-1] if name[-1:] in ("/", os.sep) else name
-        components = candidate.replace(os.sep, "/").split("/")
-        if os.path.isabs(candidate) or candidate.startswith("/"):
-            raise SigningScriptError("Illegal absolute archive member name: {}".format(name))
-        if any(component in ("", os.path.pardir) for component in components):
-            raise SigningScriptError("Illegal archive member name: {}".format(name))
-
-
-# _validate_tar_members {{{1
-def _validate_tar_members(members):
-    """Only accept regular files, directories, and symlinks that stay inside the archive.
-
-    Containment shouldn't depend on the details of the extraction filter, so
-    check links ourselves before extracting: no hardlinks or special files, no
-    duplicate names, no members inside a symlinked directory, and every symlink
-    target must resolve, following other symlinks in the archive, to a path
-    inside the archive's top directory.
-
-    Member names must already have passed `_validate_archive_member_names`.
-
-    Args:
-        members (list): the `tarfile.TarInfo` objects for every archive member
-
-    Raises:
-        SigningScriptError: if any member fails these checks.
-
-    """
-
-    def split(path):
-        return tuple(part for part in path.split("/") if part not in ("", "."))
-
-    symlinks = {}
-    seen = set()
-    for member in members:
-        key = split(member.name)
-        if not (member.isreg() or member.isdir() or member.issym()) or (not key and not member.isdir()):
-            raise SigningScriptError("Unsupported archive member: {}".format(member.name))
-        if key in seen:
-            raise SigningScriptError("Duplicate archive member: {}".format(member.name))
-        seen.add(key)
-        if member.issym():
-            symlinks[key] = member.linkname
-
-    for key in seen:
-        if any(key[:i] in symlinks for i in range(1, len(key))):
-            raise SigningScriptError("Archive member inside a symlinked directory: {}".format("/".join(key)))
-
-    # Cap the total number of links followed, like the kernel's MAXSYMLINKS.
-    def resolve(parts, followed):
-        resolved = ()
-        for part in parts:
-            if part == "..":
-                if not resolved:
-                    raise SigningScriptError("Archive symlink points outside the archive")
-                resolved = resolved[:-1]
-                continue
-            resolved += (part,)
-            target = symlinks.get(resolved)
-            if target is not None:
-                if target.startswith("/"):
-                    raise SigningScriptError("Archive symlink has an absolute target")
-                followed[0] += 1
-                if followed[0] > 40:
-                    raise SigningScriptError("Too many levels of symlinks in archive")
-                resolved = resolve(resolved[:-1] + split(target), followed)
-        return resolved
-
-    for key, target in symlinks.items():
-        if not split(target):
-            raise SigningScriptError("Archive symlink {} has an empty target".format("/".join(key)))
-        if not resolve(key, [0]):
-            raise SigningScriptError("Archive symlink {} points at the top of the archive".format("/".join(key)))
-
-
-# _relpath_in_dir {{{1
-def _relpath_in_dir(path, top_dir):
-    """Return `path` relative to `top_dir`, refusing paths outside of it.
-
-    Args:
-        path (str): the path to make relative
-        top_dir (str): the directory `path` is expected to live in
-
-    Raises:
-        SigningScriptError: if `path` is outside of `top_dir`.
-
-    Returns:
-        str: `path`, relative to `top_dir`
-
-    """
-    relpath = os.path.relpath(path, top_dir)
-    if os.path.isabs(relpath) or relpath == os.path.pardir or relpath.startswith(os.path.pardir + os.sep):
-        raise SigningScriptError("{} is outside of {}!".format(path, top_dir))
-    return relpath
-
-
-# _get_zipfile_files {{{1
-@time_async_function
-async def _get_zipfile_files(from_):
-    with zipfile.ZipFile(from_, mode="r") as z:
-        files = z.namelist()
-        # Validate here as well as in `_extract_zipfile`, so that callers which
-        # select over these names before extracting are working from names that
-        # are already known to be plain relative paths (bug 2065193).
-        _validate_archive_member_names(files)
-        return files
-
-
-# _extract_zipfile {{{1
-@time_async_function
-async def _extract_zipfile(context, from_, files=None, tmp_dir=None):
-    work_dir = context.config["work_dir"]
-    tmp_dir = tmp_dir or os.path.join(work_dir, "unzipped")
-    log.debug("Extracting {} from {} to {}...".format(files or "all files", from_, tmp_dir))
-    try:
-        extracted_files = []
-        rm(tmp_dir)
-        utils.mkdir(tmp_dir)
-        with zipfile.ZipFile(from_, mode="r") as z:
-            members = z.namelist() if files is None else list(files)
-            # Validate the whole member list before writing anything, so a bad
-            # archive is refused rather than half extracted.
-            _validate_archive_member_names(members)
-            for name in members:
-                # `extract()` returns the path it actually wrote to; record that
-                # instead of re-deriving it from the member name (bug 2065193).
-                extracted_files.append(z.extract(name, path=tmp_dir))
-        return extracted_files
-    except Exception as e:
-        raise SigningScriptError(e)
-
-
-# _create_zipfile {{{1
-@time_async_function
-async def _create_zipfile(context, to, files, tmp_dir=None, mode="w"):
-    work_dir = context.config["work_dir"]
-    tmp_dir = tmp_dir or os.path.join(work_dir, "unzipped")
-    try:
-        log.info("Creating zipfile {}...".format(to))
-        with zipfile.ZipFile(to, mode=mode, compression=zipfile.ZIP_DEFLATED) as z:
-            for f in files:
-                relpath = _relpath_in_dir(f, tmp_dir)
-                z.write(f, arcname=relpath)
-        return to
-    except Exception as e:
-        raise SigningScriptError(e)
-
-
-# _get_tarfile_compression {{{1
-def _get_tarfile_compression(compression):
-    compression = compression.lstrip(".")
-    # All compression formats accepted by tarfile module
-    if compression not in ("bz2", "gz", "xz"):
-        raise SigningScriptError("{} not a supported tarfile compression format!".format(compression))
-    return compression
-
-
-# _get_tarfile_files {{{1
-@time_async_function
-async def _get_tarfile_files(from_, compression):
-    compression = _get_tarfile_compression(compression)
-    with tarfile.open(from_, mode="r:{}".format(compression)) as t:
-        files = t.getmembers()
-        # Validate every member, not just the regular files we return: a bad
-        # name anywhere in the archive means we refuse the archive, and callers
-        # select over these names before extracting (bug 2065193).
-        _validate_archive_member_names([f.name for f in files])
-        _validate_tar_members(files)
-        return [f.name for f in files if f.isfile()]
-
-
-# _extract_tarfile {{{1
-@time_async_function
-async def _extract_tarfile(context, from_, compression, tmp_dir=None):
-    work_dir = context.config["work_dir"]
-    tmp_dir = tmp_dir or os.path.join(work_dir, "untarred")
-    compression = _get_tarfile_compression(compression)
-    try:
-        files = []
-        rm(tmp_dir)
-        utils.mkdir(tmp_dir)
-        with tarfile.open(from_, mode="r:{}".format(compression)) as t:
-            names = t.getnames()
-            # Validate the whole member list before writing anything, so a bad
-            # archive is refused rather than half extracted.
-            _validate_archive_member_names(names)
-            _validate_tar_members(t.getmembers())
-            t.extractall(path=tmp_dir, filter="data")
-            for name in names:
-                # Names are validated above, but check containment of the
-                # recorded path as well (bug 2065193).
-                path = os.path.join(tmp_dir, name)
-                _relpath_in_dir(path, tmp_dir)
-                os.path.isfile(path) and files.append(path)
-        return files
-    except Exception as e:
-        raise SigningScriptError(e)
-
-
-# _owner_filter {{{1
-def _owner_filter(tarinfo_obj):
-    """Force file ownership to be root, Bug 1473850."""
-    tarinfo_obj.uid = 0
-    tarinfo_obj.gid = 0
-    tarinfo_obj.uname = ""
-    tarinfo_obj.gname = ""
-    return tarinfo_obj
-
-
-def _create_xz_tarfile(to, files, rel_dir):
-    """Creates an xz tarball with max compression"""
-    filters = [
-        {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME},
-    ]
-    with lzma.open(to, "wb", filters=filters) as dest, tarfile.open(mode="w|", fileobj=dest) as tf:
-        for f in files:
-            relpath = _relpath_in_dir(f, rel_dir)
-            tf.add(f, arcname=relpath, filter=_owner_filter)
-    return to
-
-
-# _create_tarfile {{{1
-@time_async_function
-async def _create_tarfile(context, to, files, compression, tmp_dir=None):
-    work_dir = context.config["work_dir"]
-    tmp_dir = tmp_dir or os.path.join(work_dir, "untarred")
-    compression = _get_tarfile_compression(compression)
-    try:
-        log.info("Creating tarfile {}...".format(to))
-        if compression == "xz":
-            return _create_xz_tarfile(to, files, tmp_dir)
-
-        with tarfile.open(to, mode="w:{}".format(compression)) as t:
-            for f in files:
-                relpath = _relpath_in_dir(f, tmp_dir)
-                t.add(f, arcname=relpath, filter=_owner_filter)
-        return to
-    except Exception as e:
-        raise SigningScriptError(e)
+    if index not in listing.regular:
+        raise SigningScriptError('`precomplete` in "{}" is not a regular file'.format(archive))
+    return index
 
 
 def _encode_single_file(fp, signing_req):
@@ -1660,8 +1403,9 @@ async def sign_authenticode(context, orig_path, fmt, *, authenticode_comment=Non
 
     Supported formats are a single file or a zip.
 
-    If a zip is passed in, extract it and only sign unsigned files that don't
-    match certain patterns (see `_should_sign_windows`). Then recreate the zip.
+    If a zip is passed in, only sign unsigned files that don't match certain
+    patterns (see `_should_sign_windows`). Only those files are written to
+    disk; then the zip is rewritten with the signed files.
 
     Args:
         context (Context): the signing context
@@ -1676,27 +1420,34 @@ async def sign_authenticode(context, orig_path, fmt, *, authenticode_comment=Non
 
     """
     _, file_extension = os.path.splitext(orig_path)
-    # This will get cleaned up when we nuke `work_dir`. Clean up at that point
-    # rather than immediately after `sign_signcode`, to optimize task runtime
-    # speed over disk space.
-    tmp_dir = None
-    # Extract the zipfile
     if file_extension == ".zip":
+        # This will get cleaned up when we nuke `work_dir`. Clean up at that point
+        # rather than immediately after `sign_signcode`, to optimize task runtime
+        # speed over disk space.
         tmp_dir = tempfile.mkdtemp(prefix="zip", dir=context.config["work_dir"])
-        files = await _extract_zipfile(context, orig_path, tmp_dir=tmp_dir)
+        listing = _get_zipfile_listing(orig_path)
+        files = list(listing.names.values())
+        to_sign = {}
+        for index, name in listing.files.items():
+            if _should_sign_windows(name):
+                # Keep the extension, which `_should_sign_windows` limits to a
+                # few known ones: signing depends on it.
+                to_sign[index] = os.path.join(tmp_dir, "member{}{}".format(index, os.path.splitext(name)[1]))
     else:
         files = [orig_path]
-    files_to_sign = [file for file in files if _should_sign_windows(file)]
-    if not files_to_sign:
+        to_sign = {None: orig_path} if _should_sign_windows(orig_path) else {}
+    if not to_sign:
         raise SigningScriptError("Did not find any files to sign, all files: {}".format(files))
+    if file_extension == ".zip":
+        _extract_zipfile_members(orig_path, listing, to_sign)
 
     # Sign the appropriate inner files
-    tasks = [asyncio.create_task(sign_authenticode_file(context, file_, fmt, authenticode_comment=authenticode_comment)) for file_ in files_to_sign]
+    tasks = [asyncio.create_task(sign_authenticode_file(context, file_, fmt, authenticode_comment=authenticode_comment)) for file_ in to_sign.values()]
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
     [f.result() for f in done]
     if file_extension == ".zip":
-        # Recreate the zipfile
-        await _create_zipfile(context, orig_path, files, tmp_dir=tmp_dir)
+        # Rewrite the zipfile
+        _repack_zipfile(orig_path, listing, tmp_dir, replacements=to_sign)
     return orig_path
 
 
