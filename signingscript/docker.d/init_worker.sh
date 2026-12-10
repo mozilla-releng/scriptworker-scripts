@@ -176,6 +176,8 @@ case $ENV in
         test_var_set 'AUTOGRAPH_XPI_USERNAME'
         test_var_set 'AUTOGRAPH_FENIX_PASSWORD'
         test_var_set 'AUTOGRAPH_FENIX_USERNAME'
+        test_var_set 'AUTOGRAPH_WIDEVINE_PASSWORD'
+        test_var_set 'AUTOGRAPH_WIDEVINE_USERNAME'
         test_var_set 'AUTOGRAPH_STAGE_AUTHENTICODE_SHA2_PASSWORD'
         test_var_set 'AUTOGRAPH_STAGE_AUTHENTICODE_SHA2_USERNAME'
         test_var_set 'AUTOGRAPH_STAGE_MAR_PASSWORD'
@@ -186,6 +188,8 @@ case $ENV in
         test_var_set 'AUTOGRAPH_STAGE_XPI_USERNAME'
         test_var_set 'AUTOGRAPH_STAGE_FENIX_PASSWORD'
         test_var_set 'AUTOGRAPH_STAGE_FENIX_USERNAME'
+        test_var_set 'AUTOGRAPH_STAGE_WIDEVINE_PASSWORD'
+        test_var_set 'AUTOGRAPH_STAGE_WIDEVINE_USERNAME'
         ;;
     esac
     ;;
@@ -272,6 +276,8 @@ case $ENV in
         test_var_set 'AUTOGRAPH_FENNEC_RELEASE_USERNAME'
         test_var_set 'AUTOGRAPH_RPMSIGN_USERNAME'
         test_var_set 'AUTOGRAPH_RPMSIGN_PASSWORD'
+        test_var_set 'AUTOGRAPH_WIDEVINE_PASSWORD'
+        test_var_set 'AUTOGRAPH_WIDEVINE_USERNAME'
         ;;
     esac
     ;;
