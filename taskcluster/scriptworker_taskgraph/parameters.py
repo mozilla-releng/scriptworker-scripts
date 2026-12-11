@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-
+import subprocess
 from typing import Literal, Optional
 
 from taskgraph.parameters import extend_parameters_schema
@@ -54,4 +54,12 @@ def get_decision_parameters(graph_config, parameters):
                 parameters["docker_tag"] = tag
                 break
         if parameters["docker_tag"] in PUSH_TAGS and parameters["level"] == "3":
+            if parameters["docker_tag"] == "production":
+                _ensure_on_master(parameters["head_rev"])
             parameters["optimize_target_tasks"] = False
+
+
+def _ensure_on_master(rev):
+    subprocess.run(["git", "fetch", "origin", "master"], check=True)
+    if subprocess.run(["git", "merge-base", "--is-ancestor", rev, "FETCH_HEAD"]).returncode != 0:
+        raise Exception(f"Refusing to deploy {rev} to production. It's not on master")
