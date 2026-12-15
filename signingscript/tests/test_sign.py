@@ -211,19 +211,13 @@ async def test_sign_file_with_autograph_raises_http_error(context, mocker, to, e
 
 # sign_file_detached {{{1
 @pytest.mark.asyncio
-async def test_sign_file_detached(context, mocker):
-    path = "hello.txt"
+async def test_sign_file_detached(context, mocker, tmp_path):
+    path = tmp_path / "hello.txt"
     data = b"Hello there!"
+    path.write_bytes(data)
 
-    h = sha256()
-    h.update(data)
-    expected_hash = base64.b64encode(h.digest()).decode("ascii")
+    expected_hash = base64.b64encode(sha256(data).digest()).decode("ascii")
     expected_signature = b"0" * 512
-
-    open_mock = mocker.mock_open(read_data=data)
-    # mock_open doesn't implement getbuffer or readinto
-    open_mock.return_value.getbuffer.side_effect = lambda: memoryview(data)
-    mocker.patch("builtins.open", open_mock, create=True)
 
     mocked_session = MockedSession(signature=base64.b64encode(expected_signature))
     mocker.patch.object(context, "session", new=mocked_session)
@@ -241,9 +235,7 @@ async def test_sign_file_detached(context, mocker):
     called_with_data = mocked_session.post.call_args[1]["data"]
     assert json.loads(called_with_data.read())[0]["input"] == expected_hash
 
-    open_mock.assert_called_with(f"{path}.sig", "wb")
-    fh_mock = open_mock.return_value.__enter__.return_value
-    fh_mock.write.assert_called_with(expected_signature)
+    assert (tmp_path / "hello.txt.sig").read_bytes() == expected_signature
 
 
 # get_mar_verification_key {{{1
