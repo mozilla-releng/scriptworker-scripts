@@ -14,6 +14,9 @@ case $COT_PRODUCT in
   firefox)
     export TASKCLUSTER_SCOPE_PREFIX="project:releng:ship-it:"
     ;;
+  enterprise)
+    export TASKCLUSTER_SCOPE_PREFIX="project:enterprise:releng:ship-it:"
+    ;;
   mobile)
     export TASKCLUSTER_SCOPE_PREFIX="project:mobile:releng:ship-it:"
     ;;
