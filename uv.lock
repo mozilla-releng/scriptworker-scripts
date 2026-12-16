@@ -3393,7 +3393,7 @@ wheels = [
 
 [[package]]
 name = "scriptworker"
-version = "64.0.2"
+version = "64.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -3408,9 +3408,9 @@ dependencies = [
     { name = "taskcluster" },
     { name = "taskcluster-taskgraph" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b4/bf/b4da4f11b77db7a7ad18bfbbc01d4783217e139dca1708c9cf3e2bc30874/scriptworker-64.0.2.tar.gz", hash = "sha256:388dbc2c39b1f2980113e5b07f837e4e76b6bd6fe9ccd62c3de0372e7755ceaa", size = 107203, upload-time = "2026-11-06T14:52:34.568Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/15/86/b0ae491541e1e7388ddb82fb487a0e0f9f6799d158653625c17a1590a508/scriptworker-64.1.0.tar.gz", hash = "sha256:7a90fd8fc0ff223564027d7cbc4f0816d2485bb2ab743bf7aa6ddcb7c6cdf148", size = 108391, upload-time = "2026-12-16T14:52:29.928Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/86/00/f34f3d7719c06bd50f14ac4b0a5d7cb428ba7d96951894c5b170eb2f607b/scriptworker-64.0.2-py3-none-any.whl", hash = "sha256:14ad0457d68d1c3c62de622d1e3d51976221786de667d3c9a8bb3ffafc1073ef", size = 85483, upload-time = "2026-11-06T14:52:32.838Z" },
+    { url = "https://files.pythonhosted.org/packages/36/6b/b6001670aa0ed6d7cfeaddb6db49f180babbadf595b1b76b9f211476fcdb/scriptworker-64.1.0-py3-none-any.whl", hash = "sha256:519ac811f6cdadf7c2728f89435e1f3172bccbf51a03f61786cb487661957de2", size = 86615, upload-time = "2026-12-16T14:52:28.568Z" },
 ]
 
 [[package]]
