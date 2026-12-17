@@ -19,6 +19,7 @@ from beetmoverscript.utils import (
     get_credentials,
     get_hash,
     get_partials_props,
+    get_partner_build_numbers,
     get_partner_candidates_prefix,
     get_partner_match,
     get_partner_releases_prefix,
@@ -29,6 +30,7 @@ from beetmoverscript.utils import (
     is_release_action,
     matches_exclude,
     validated_task_id,
+    warn_unmatched_partners,
     write_file,
     write_json,
 )
@@ -275,8 +277,114 @@ def test_get_releases_prefix(product, version, expected):
 
 
 # get_partner_candidates_prefix {{{1
-def test_get_partner_candidates_prefix():
-    assert get_partner_candidates_prefix("foo/", "p1/s2") == "foo/partner-repacks/p1/s2/v1/"
+@pytest.mark.parametrize(
+    "partner_build_number,expected",
+    (
+        (1, "foo/partner-repacks/p1/s2/v1/"),
+        (10, "foo/partner-repacks/p1/s2/v10/"),
+        (202501231439, "foo/partner-repacks/p1/s2/v202501231439/"),
+    ),
+)
+def test_get_partner_candidates_prefix(partner_build_number, expected):
+    assert get_partner_candidates_prefix("foo/", "p1/s2", partner_build_number) == expected
+
+
+# get_partner_build_numbers {{{1
+REPACK_CONFIG = {
+    "release-partner-repack": {
+        "p1": {"s1": {"build_number": 1, "publish_to_releases": True}, "s2": {"build_number": 202501231439, "publish_to_releases": True}},
+        "p2": {"s3": {"build_number": 4, "publish_to_releases": False}, "s4": {"build_number": 1}},
+    }
+}
+ATTRIBUTION_CONFIG = {
+    "release-partner-attribution": {
+        "defaults": {"medium": "distribution"},
+        "configs": [
+            {"campaign": "p3", "content": "c1", "build_number": 7, "publish_to_releases": True},
+            {"campaign": "p3", "content": "c2", "build_number": 1, "publish_to_releases": True},
+            {"campaign": "p3", "content": "c3", "build_number": 1},
+        ],
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    (
+        # deprecated partners field, without partner_config
+        ({}, {}),
+        ({"partners": []}, {}),
+        ({"partners": ["p1/s1", "p1/s2"]}, {"p1/s1": 1, "p1/s2": 1}),
+        # partner_config alone decides the partners, from entries with publish_to_releases
+        ({"partner_config": {}}, {}),
+        ({"partner_config": REPACK_CONFIG}, {"p1/s1": 1, "p1/s2": 202501231439}),
+        ({"partner_config": ATTRIBUTION_CONFIG}, {"p3/c1": 7, "p3/c2": 1}),
+        ({"partner_config": {**REPACK_CONFIG, **ATTRIBUTION_CONFIG}}, {"p1/s1": 1, "p1/s2": 202501231439, "p3/c1": 7, "p3/c2": 1}),
+        ({"partner_config": {"release-partner-repack": {"p1": {"s1": {"build_number": 1.0, "publish_to_releases": True}}}}}, {"p1/s1": 1}),
+        # the deprecated partners field is ignored when partner_config is set
+        ({"partners": ["p2/s3", "p9/s9"], "partner_config": REPACK_CONFIG}, {"p1/s1": 1, "p1/s2": 202501231439}),
+        ({"partners": ["p1/s1"], "partner_config": {}}, {}),
+        # EME-free repacks aren't pushed as partners, so their config is ignored
+        ({"partner_config": {"release-eme-free-repack": {"p1": {"s1": {"build_number": 5, "publish_to_releases": True}}}}}, {}),
+        # the same partner as a repack and an attribution is fine when the build numbers agree
+        (
+            {
+                "partner_config": {
+                    "release-partner-repack": {"p1": {"s1": {"build_number": 3, "publish_to_releases": True}}},
+                    "release-partner-attribution": {"configs": [{"campaign": "p1", "content": "s1", "build_number": 3, "publish_to_releases": True}]},
+                },
+            },
+            {"p1/s1": 3},
+        ),
+    ),
+)
+def test_get_partner_build_numbers(payload, expected):
+    partner_build_numbers = get_partner_build_numbers(payload)
+    assert partner_build_numbers == expected
+    assert all(type(partner_build_number) is int for partner_build_number in partner_build_numbers.values())
+
+
+def test_get_partner_build_numbers_conflict():
+    payload = {
+        "partner_config": {
+            "release-partner-repack": {"p1": {"s1": {"build_number": 3, "publish_to_releases": True}}},
+            "release-partner-attribution": {"configs": [{"campaign": "p1", "content": "s1", "build_number": 4, "publish_to_releases": True}]},
+        },
+    }
+    with pytest.raises(TaskVerificationError, match="Conflicting partner build numbers for p1/s1: 3 and 4"):
+        get_partner_build_numbers(payload)
+
+
+@pytest.mark.parametrize(
+    "payload,expected_info,expected_warnings",
+    (
+        (
+            {"partners": ["p1/s1", "p1/s2"]},
+            ["Using partner build number 1 for partner p1/s1", "Using partner build number 1 for partner p1/s2"],
+            ["The `partners` payload field is deprecated, use `partner_config` instead"],
+        ),
+        ({"partners": []}, [], []),
+        (
+            {"partner_config": REPACK_CONFIG},
+            ["Using partner build number 1 for partner p1/s1", "Using partner build number 202501231439 for partner p1/s2"],
+            [],
+        ),
+        (
+            {"partners": ["p1/s1"], "partner_config": REPACK_CONFIG},
+            [
+                "Ignoring the deprecated `partners` payload field because `partner_config` is set",
+                "Using partner build number 1 for partner p1/s1",
+                "Using partner build number 202501231439 for partner p1/s2",
+            ],
+            [],
+        ),
+    ),
+)
+def test_get_partner_build_numbers_logging(caplog, payload, expected_info, expected_warnings):
+    caplog.set_level("INFO", logger="beetmoverscript.utils")
+    get_partner_build_numbers(payload)
+    assert [r.getMessage() for r in caplog.records if r.levelname == "INFO"] == expected_info
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == expected_warnings
 
 
 # get_partner_releases_prefix {{{1
@@ -311,17 +419,34 @@ def test_release_exclude(keyname, expected):
 
 # get_partner_match {{{1
 @pytest.mark.parametrize(
-    "keyname,partners,expected",
+    "keyname,partner_build_numbers,expected",
     (
-        ("blah.excludeme", [], None),
-        ("foo/partner-repacks/p1/s1/v1/baz/biz.buzz", ["p1/s1"], "p1/s1"),
-        ("foo/partner-repacks/p1/s1/v1/baz/biz.buzz", ["p1/s1", "p1/s2"], "p1/s1"),
-        ("foo/partner-repacks/p1/s2/v1/baz/biz.buzz", ["p1/s1", "p1/s2"], "p1/s2"),
-        ("foo/partner-repacks/p2/s3/v1/baz/biz.buzz", ["p1/s1", "p1/s2"], None),
+        ("blah.excludeme", {}, None),
+        ("foo/partner-repacks/p1/s1/v1/baz/biz.buzz", {"p1/s1": 1}, "p1/s1"),
+        ("foo/partner-repacks/p1/s1/v1/baz/biz.buzz", {"p1/s1": 1, "p1/s2": 1}, "p1/s1"),
+        ("foo/partner-repacks/p1/s2/v1/baz/biz.buzz", {"p1/s1": 1, "p1/s2": 1}, "p1/s2"),
+        ("foo/partner-repacks/p2/s3/v1/baz/biz.buzz", {"p1/s1": 1, "p1/s2": 1}, None),
+        # v1/ must not match v10/ or v12/, and vice versa
+        ("foo/partner-repacks/p1/s1/v10/baz/biz.buzz", {"p1/s1": 1}, None),
+        ("foo/partner-repacks/p1/s1/v12/baz/biz.buzz", {"p1/s1": 1}, None),
+        ("foo/partner-repacks/p1/s1/v1/baz/biz.buzz", {"p1/s1": 10}, None),
+        ("foo/partner-repacks/p1/s1/v10/baz/biz.buzz", {"p1/s1": 10}, "p1/s1"),
+        # a timestamp partner build number only matches its own directory
+        ("foo/partner-repacks/p1/s1/v202501231439/baz/biz.buzz", {"p1/s1": 202501231439, "p1/s2": 1}, "p1/s1"),
+        ("foo/partner-repacks/p1/s1/v1/baz/biz.buzz", {"p1/s1": 202501231439, "p1/s2": 1}, None),
+        ("foo/partner-repacks/p1/s2/v1/baz/biz.buzz", {"p1/s1": 202501231439, "p1/s2": 1}, "p1/s2"),
+        ("foo/partner-repacks/p1/s2/v202501231439/baz/biz.buzz", {"p1/s1": 202501231439, "p1/s2": 1}, None),
     ),
 )
-def test_get_partner_match(keyname, partners, expected):
-    assert get_partner_match(keyname, "foo/", partners) == expected
+def test_get_partner_match(keyname, partner_build_numbers, expected):
+    assert get_partner_match(keyname, "foo/", partner_build_numbers) == expected
+
+
+# warn_unmatched_partners {{{1
+def test_warn_unmatched_partners(caplog):
+    caplog.set_level("WARNING", logger="beetmoverscript.utils")
+    warn_unmatched_partners("foo/", {"p1/s1": 202501231439, "p1/s2": 1}, {"p1/s2"})
+    assert [r.getMessage() for r in caplog.records] == ["Not pushing partner p1/s1: no files found for partner build number 202501231439 under foo/partner-repacks/p1/s1/v202501231439/"]
 
 
 # product_name {{{1

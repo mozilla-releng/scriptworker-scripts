@@ -54,11 +54,68 @@
                     "uniqueItems": true
                 },
                 "partners": {
+                    "description": "Deprecated: ignored when partner_config is set. Partners to push from partner build number 1.",
+                    "deprecated": true,
                     "type": "array",
                     "minItems": 0,
                     "uniqueItems": true,
                     "items": {
                         "type": "string"
+                    }
+                },
+                "partner_config": {
+                    "description": "Same structure as release_partner_config of the release promotion action. Partners to push are its repack and attribution entries with publish_to_releases set.",
+                    "type": "object",
+                    "properties": {
+                        "release-partner-attribution": {
+                            "type": "object",
+                            "properties": {
+                                "defaults": {
+                                    "type": "object"
+                                },
+                                "configs": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "campaign": {
+                                                "type": "string"
+                                            },
+                                            "content": {
+                                                "type": "string"
+                                            },
+                                            "build_number": {
+                                                "type": "integer",
+                                                "minimum": 1
+                                            },
+                                            "publish_to_releases": {
+                                                "type": "boolean"
+                                            }
+                                        },
+                                        "required": ["campaign", "content", "build_number"]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "object",
+                                "properties": {
+                                    "build_number": {
+                                        "type": "integer",
+                                        "minimum": 1
+                                    },
+                                    "publish_to_releases": {
+                                        "type": "boolean"
+                                    }
+                                },
+                                "required": ["build_number"]
+                            }
+                        }
                     }
                 }
             },
