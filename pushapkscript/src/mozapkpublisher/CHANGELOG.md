@@ -9,6 +9,10 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 * Added support for pushing APKs to the vivo app store, via `--store vivo`, authenticated with `--vivo-access-key` and `--vivo-access-secret`. The store has no staged rollout and holds one APK per app version, so a `--rollout-percentage` and a multi-APK push are both refused.
 * `--store samsung`, `--store huawei` and `--store vivo` can schedule the release instead of publishing as soon as review passes, with `--scheduled-release-date` (an ISO 8601 datetime with a UTC offset). It requires `--submit` and cannot be combined with `--rollout-percentage`. vivo schedules at most 8 days ahead. On samsung the date is sent as `startPublicationDate` (in UTC) with `publicationType` 02; on huawei as the `releaseTime` of a full release.
 
+### Fixed
+
+* `--store huawei` no longer fails outright when `app-submit` times out (HTTP 408 or 504, or a client timeout other than a connection timeout), since AppGallery may have accepted the submission anyway. It polls `app-info` for up to 10 minutes instead, and succeeds once the uploaded version code is under review, waiting to be released, or released. Otherwise it fails with the original timeout and the last observed state, without uploading, binding or submitting again. `app-info` does not report a full release's scheduled time, so when a submission is confirmed this way, a warning says the `--scheduled-release-date` could not be verified.
+
 ## [12.0.0] - 2026-09-03
 
 ### Added

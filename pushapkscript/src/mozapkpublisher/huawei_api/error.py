@@ -17,9 +17,5 @@ class HuaweiUploadException(HuaweiException):
     pass
 
 
-class HuaweiContentInfoException(HuaweiException):
-    pass
-
-
 class HuaweiUpdateException(HuaweiException):
     pass
